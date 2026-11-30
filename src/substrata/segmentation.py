@@ -730,6 +730,71 @@ def sample_query_points(
     return sums / counts
 
 
+def _occlusion_zbuffer(top_cam, top_rel, top_depth, top_x, top_y, cam_list, pcd, world_transform,
+                       discard_threshold, verbose=True):
+    """Occlusion test for the kept views by a coarse depth buffer per camera (in place: blocked views get
+    ``top_cam`` -1 and ``top_rel`` inf).
+
+    For each camera with kept views, the cloud points within ``settings.SEGMENT_MAX_VIEW_DISTANCE`` of it (a
+    ``settings.SEGMENT_ZBUFFER_POINTS`` subsample of ``pcd``) are projected into it and the nearest depth is kept
+    per ``settings.SEGMENT_ZBUFFER_CELL_PX`` pixel cell (the 3 x 3 cell neighbourhood minimum, so a sparse cloud
+    leaves no holes in front surfaces). A view is blocked when that nearest surface lies more than
+    ``discard_threshold`` (world units, as the ray-march test's distance between the first hit and the point) in
+    front of the point along the camera axis. Equivalent to the ray-march test (``pcd.get_intercept`` per view)
+    up to the cell size, and O(cameras) numpy passes instead of a Python ray-march per view.
+    """
+    from scipy.ndimage import minimum_filter
+    from scipy.spatial import cKDTree
+    from substrata import settings
+
+    P = np.asarray(pcd.points, dtype=float)
+    k = int(getattr(settings, "SEGMENT_ZBUFFER_POINTS", 20_000_000))
+    if len(P) > k:
+        P = P[np.random.default_rng(0).choice(len(P), k, replace=False)]
+    if world_transform is not None and not np.allclose(world_transform, np.eye(4)):
+        W = np.asarray(world_transform, dtype=float)
+        s_w = float(np.cbrt(abs(np.linalg.det(W[:3, :3]))))
+        P = (np.hstack([P, np.ones((len(P), 1))]) @ np.linalg.inv(W).T)[:, :3]
+    else:
+        s_w = 1.0
+    tol = float(discard_threshold) / s_w                                   # world -> original units
+    r = float(getattr(settings, "SEGMENT_MAX_VIEW_DISTANCE", 12.0) or 12.0) / s_w
+    cpx = int(getattr(settings, "SEGMENT_ZBUFFER_CELL_PX", 24))
+    tree = cKDTree(P)
+    kept = np.argwhere(top_cam >= 0)
+    if not len(kept):
+        return
+    order = np.argsort(top_cam[kept[:, 0], kept[:, 1]], kind="stable")
+    kept = kept[order]; cams_k = top_cam[kept[:, 0], kept[:, 1]]
+    starts = np.flatnonzero(np.r_[True, cams_k[1:] != cams_k[:-1]]); ends = np.r_[starts[1:], len(kept)]
+    it = zip(starts, ends)
+    if verbose:
+        it = tqdm(list(it), desc="Occlusion check (depth buffer)", unit="cam")
+    n_blocked = 0
+    for a, b in it:
+        cam = cam_list[cams_k[a]]; views = kept[a:b]
+        centre = np.asarray(getattr(cam, "orig_coords", None) if getattr(cam, "orig_coords", None) is not None
+                            else cam.coords, dtype=float).ravel()[:3]
+        idx = np.asarray(tree.query_ball_point(centre, r), dtype=int)
+        if idx.size == 0:
+            continue
+        x, y, depth, _rel, in_view = (np.atleast_1d(np.asarray(v)) for v in cam.project_points(P[idx], use_orig_coords=True))
+        ok = in_view & (depth > 0)
+        if not ok.any():
+            continue
+        s = cam.sensor; nx, ny = int(np.ceil(s.width / cpx)), int(np.ceil(s.height / cpx))
+        cx = np.clip((x[ok] / cpx).astype(int), 0, nx - 1); cy = np.clip((y[ok] / cpx).astype(int), 0, ny - 1)
+        zb = np.full(nx * ny, np.inf); np.minimum.at(zb, cy * nx + cx, depth[ok])
+        zb = minimum_filter(zb.reshape(ny, nx), size=3, mode="nearest")
+        q, j = views[:, 0], views[:, 1]
+        px = np.clip((top_x[q, j] / cpx).astype(int), 0, nx - 1); py = np.clip((top_y[q, j] / cpx).astype(int), 0, ny - 1)
+        blocked = zb[py, px] < top_depth[q, j] - tol
+        top_cam[q[blocked], j[blocked]] = -1; top_rel[q[blocked], j[blocked]] = np.inf; n_blocked += int(blocked.sum())
+    if verbose:
+        print(f"[occlusion] depth buffer: {n_blocked:,} of {len(kept):,} views blocked")
+
+
+
 def _match_points_to_cameras_multi(
     query_coords: np.ndarray,
     cams,
@@ -793,6 +858,19 @@ def _match_points_to_cameras_multi(
     from .cameras import can_project
 
     cam_list = list(cams)
+    # Spatial pre-filter: a camera can only see (relevantly) the query points near it, so project just the points
+    # within ``max_view_distance`` (world units) of its centre instead of all of them (a photo covers a few m2 of a
+    # plot of thousands). ``settings.SEGMENT_MAX_VIEW_DISTANCE``; None projects every point (the old behaviour).
+    max_d = getattr(settings, "SEGMENT_MAX_VIEW_DISTANCE", None)
+    tree = None
+    if max_d is not None and n > 0:
+        from scipy.spatial import cKDTree
+        if world_transform is not None and not np.allclose(world_transform, np.eye(4)):
+            s_w = float(np.cbrt(abs(np.linalg.det(np.asarray(world_transform, dtype=float)[:3, :3]))))
+        else:
+            s_w = 1.0
+        r_orig = float(max_d) / s_w if s_w > 0 else None
+        tree = cKDTree(orig) if r_orig else None
     top_rel = np.full((n, views), np.inf)
     top_cam = np.full((n, views), -1, dtype=int)
     top_x = np.zeros((n, views))
@@ -807,14 +885,25 @@ def _match_points_to_cameras_multi(
     for ci, cam in enumerate(iterator):
         if (getattr(cam, "enabled", True) is False and not include_disabled) or not can_project(cam):
             continue  # (disabled, or no calibrated sensor / no pose of its own)
-        x, y, depth, rel, in_view = cam.project_points(orig, use_orig_coords=True)
-        available += in_view & (depth > 0)
+        centre = getattr(cam, "orig_coords", None)
+        centre = getattr(cam, "coords", None) if centre is None else centre
+        if tree is not None and centre is not None:          # (a camera without a position: every point)
+            centre = np.asarray(centre, dtype=float).ravel()[:3]
+            sub = np.asarray(tree.query_ball_point(centre, r_orig), dtype=int)
+            if sub.size == 0:
+                continue
+            x, y, depth, rel, in_view = cam.project_points(orig[sub], use_orig_coords=True)
+        else:
+            sub = rows
+            x, y, depth, rel, in_view = cam.project_points(orig, use_orig_coords=True)
+        x, y, depth, rel, in_view = (np.atleast_1d(np.asarray(v)) for v in (x, y, depth, rel, in_view))
+        available[sub] += in_view & (depth > 0)
         # Replace each query's worst kept view when this camera beats it.
-        worst = np.argmax(top_rel, axis=1)
-        better = in_view & (depth > 0) & (rel < top_rel[rows, worst])
+        worst = np.argmax(top_rel[sub], axis=1)
+        better = in_view & (depth > 0) & (rel < top_rel[sub, worst])
         if not better.any():
             continue
-        q = rows[better]
+        q = sub[better]
         j = worst[better]
         top_rel[q, j] = rel[better]
         top_cam[q, j] = ci
@@ -822,7 +911,10 @@ def _match_points_to_cameras_multi(
         top_y[q, j] = y[better]
         top_depth[q, j] = depth[better]
 
-    if occlusion and pcd is not None:
+    if occlusion and pcd is not None and getattr(settings, "SEGMENT_OCCLUSION_METHOD", "raymarch") == "zbuffer":
+        _occlusion_zbuffer(top_cam, top_rel, top_depth, top_x, top_y, cam_list, pcd, world_transform,
+                           discard_threshold, verbose=verbose)
+    elif occlusion and pcd is not None:
         pcd.build_kd_tree()
         kept = np.argwhere(top_cam >= 0)
         it = (

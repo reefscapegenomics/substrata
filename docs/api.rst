@@ -13,7 +13,8 @@ objects — :class:`~substrata.pointclouds.PointCloud`,
 public names of the core modules in one flat namespace (annotations, sidecars,
 color_calibration, pathrepair, cameras, pointclouds, stratified, initializer,
 measurements, visualizations, geom, settings, classification, pointfeatures,
-ortho, animations, segmentation, imageadjust and annotationpages; they are imported
+ortho, animations, segmentation, imageadjust, annotationpages, imagecrops and
+colonies; they are imported
 on first use). Import the other modules by name, e.g.
 ``from substrata import imagesync``.
 
@@ -58,7 +59,8 @@ Analysis and Processing
 -----------------------
 
 Terrain and ecology metrics, color calibration from ColorChecker targets, the
-classification (crop and point-feature classifiers) and segmentation tooling,
+classification (crop and point-feature classifiers) and segmentation tooling, coral
+colonies in 3-D and the colony layer of annotation sets (``substrata colonies``),
 training-data curation (``substrata curate``), and predictions from one camera
 group (``substrata predict --camera-group``).
 
@@ -83,6 +85,16 @@ group (``substrata predict --camera-group``).
     :show-inheritance:
 
 .. automodule:: substrata.segmentation
+    :members:
+    :undoc-members:
+    :show-inheritance:
+
+.. automodule:: substrata.colonies
+    :members:
+    :undoc-members:
+    :show-inheritance:
+
+.. automodule:: substrata.colonylayer
     :members:
     :undoc-members:
     :show-inheritance:

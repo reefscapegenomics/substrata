@@ -1015,6 +1015,171 @@ def _write_recolored_decimated(pcd, seg, codes, output_path):
     o3d.io.write_point_cloud(output_path, o3d_pcd)
 
 
+def handle_colonies(args):
+    """Coral colonies in 3-D (colonies.py), kept as the colony layer of an
+    annotation set (colonylayer.py).
+
+    ``--points`` is an annotation set. Its rows' colonies are grown in place
+    (targeted annotations: one point per colony), or it seeds a set of colonies of
+    its own (``--derive``, ``--into``: a sampling set such as intercepts, whose
+    points are linked to the colony they lie on, never moved). The default
+    follows the set's sidecar type (intercepts and image points: derived). Each
+    colony is outlined by SAM2 in the main cameras' photos and decided on the
+    stratified cloud; a point classifier (``--classifier`` or the project's)
+    votes on its label. Running it again only does what is new; reviewed
+    colonies are never grown again.
+    """
+    import fnmatch
+
+    from substrata import annotations as annotations_mod
+    from substrata import colonies, colonylayer, pointfeatures, stratified
+    from substrata.initializer import ProjectInitializer
+
+    points = os.path.abspath(args.points)
+    if not os.path.isfile(points):
+        raise SystemExit(f"No annotation set {points}")
+    if colonylayer.is_layer_file(points):
+        raise SystemExit(f"{points} is a colony layer's own file: give its annotation set.")
+    tag = getattr(args, "tag", None)
+    if tag is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", tag):
+        raise SystemExit(f"Invalid --tag {tag!r}; use letters, digits, '.', '_' or '-'.")
+    pats = args.labels or None
+
+    base, cwd = _cwd_base()
+    if args.export_wide:  # (no project needed)
+        target = os.path.abspath(args.into) if args.into else points
+        if not colonylayer.has_layer(target):
+            raise SystemExit(f"{target} has no colony layer.")
+        colonylayer.export_wide(target, args.export_wide)
+        print(f"Colonies of {os.path.basename(target)}: {args.export_wide}")
+        return
+
+    init = ProjectInitializer(path=cwd, local=getattr(args, "local", False))
+    init.ply_filepath = None  # (the decimated cloud is not needed: the stratified one is read by region)
+    init.initialize()
+    annos_dir = init.annos_root or os.path.join(cwd, f"{init.id}.annos")
+    if args.in_place:
+        workflow = "in_place"
+    elif args.derive or args.into:
+        workflow = "derived"
+    else:
+        workflow = colonylayer.default_workflow(points)
+    if workflow == "derived":
+        target = os.path.abspath(args.into or os.path.join(
+            annos_dir, f"{init.id}_colonies{'_' + tag if tag else ''}.csv"))
+        if target == points:
+            raise SystemExit("--into is the point set itself: use --in-place.")
+        if os.path.isfile(target) and not colonylayer.has_layer(target):
+            raise SystemExit(f"{target} has no colony layer: grow its own colonies first "
+                             f"(substrata colonies --points {os.path.basename(target)} --in-place).")
+    else:
+        target = points
+    from substrata.frames import metres_per_unit
+    mpu = float(metres_per_unit(init.world_transform, init.scale_factor) or 1.0)
+
+    if args.link_only:
+        if workflow != "derived" or not colonylayer.has_layer(target):
+            raise SystemExit("--link-only links --points to the colonies of an existing set (--into).")
+        if not colonylayer.layer_settings(target).get("m_per_unit"):
+            colonylayer.update_layer_settings(target, m_per_unit=mpu)
+        r = colonylayer.link_points(target, points, labels=pats, use_predictions=args.use_predictions,
+                                    relink=args.relink)
+        labels = colonylayer.derive_labels(target)
+        print(f"Linked {len(r['linked'])} points to colonies of {os.path.basename(target)} "
+              f"({len(r['kept'])} links kept, {len(r['unlinked'])} labelled points on no colony); "
+              f"{len(labels)} colony labels from the points.")
+        return
+
+    if init.cams is None:
+        raise SystemExit("No cameras found; colonies need camera poses + photos.")
+    if not init.ply_stratified:
+        raise SystemExit("Colonies read the full cloud by region: stratify it first "
+                         "(substrata stratify).")
+    if getattr(args, "photo_path_replace", None):
+        init.cams.set_filepath_replace(*args.photo_path_replace)
+
+    # the points: their positions pick the cloud detail (and the main camera type)
+    anns = annotations_mod.Annotations(points, orig_coords_only=True)
+    chosen = [a for a in anns.data.values()
+              if not pats or any(fnmatch.fnmatch(
+                  (a.label or "") or ((a.pred_label or "") if args.use_predictions else ""), q)
+                  for q in pats)]
+    if args.limit:
+        chosen = chosen[: args.limit]
+    if not chosen:
+        raise SystemExit(f"No points in {points}" + (f" with a label matching {' '.join(pats)}." if pats else "."))
+
+    # cameras: --camera-groups, else the project's main_camera_groups, else the main camera type
+    groups = args.camera_groups or init.main_camera_groups
+    if groups:
+        cams = colonies.cameras_in_groups(init.cams, groups)
+        how = "camera groups " + ", ".join(groups)
+    else:
+        main = annotations_mod.main_camera_type(chosen, init.cams)
+        cams = [c for c in init.cams.data.values() if getattr(c, "camera_type", None) == main]
+        how = f"main camera type {main} (set main_camera_groups in the project YAML to choose)"
+    if not cams:
+        raise SystemExit(f"No cameras for {how}; groups: {', '.join(init.cams.group_names)}")
+    print(f"Cameras: {len(cams):,} ({how})")
+
+    # classifier (optional)
+    clf, clf_path = None, None
+    if not args.no_classify:
+        clf_path = args.classifier or init.classifier_filepath
+        if clf_path and pointfeatures.is_point_classifier_path(clf_path):
+            clf = pointfeatures.PointFeatureClassifier.load(clf_path)
+        elif clf_path:
+            print(f"Not a point classifier: {clf_path}; colonies get no vote.")
+            clf_path = None
+        else:
+            print("No classifier (--classifier, or 'classifier' in the project YAML): "
+                  "colonies get no vote.")
+
+    params = colonies.ColonyParams()
+    lp = stratified.StratifiedPly(init.ply_full_path)
+    probes = [np.asarray(chosen[i].orig_coords, float)
+              for i in np.linspace(0, len(chosen) - 1, min(5, len(chosen))).astype(int)]
+    rounds = colonies.rounds_for_spacing(lp, settings.COLONY_POINT_SPACING_MM / 1000.0, mpu,
+                                         probes=probes)
+    print(f"Cloud detail: {rounds} of {lp.index.counts.shape[0]} stratified rounds "
+          f"(~{settings.COLONY_POINT_SPACING_MM} mm spacing)")
+    masker = colonies.Sam2Masker(checkpoint=args.sam2_checkpoint)
+    seg = colonies.ColonySegmenter(cams, colonies.stratified_points_source(lp, rounds),
+                                   init.world_transform, masker, classifier=clf, params=params,
+                                   m_per_unit=mpu)
+    layer = dict(
+        classifier=clf_path, classifier_classes=list(clf.classes) if clf is not None else None,
+        m_per_unit=mpu, camera_groups=list(groups) if groups else None, stratified_rounds=int(rounds),
+        params={k: (list(v) if isinstance(v, tuple) else v) for k, v in vars(params).items()},
+    )
+    if workflow == "in_place":
+        colonylayer.start_layer(points, "in_place", move_to_anchor=args.move_to_anchor, **layer)
+        r = colonylayer.segment_in_place(seg, points, ids=[a.id for a in chosen], regrow=args.regrow)
+        rows = colonylayer.read_layer(points)
+        flagged = sum(1 for i in r["grown"] if rows[i]["flags"])
+        print(f"Grew {len(r['grown'])} colonies ({flagged} flagged for review) in {points}; "
+              f"{len(r['no_colony'])} points on no colony, {len(r['left'])} had one already.")
+        return
+    if colonylayer.has_layer(target):
+        colonylayer.update_layer_settings(target, **layer)
+    else:
+        colonylayer.start_layer(target, "derived", move_to_anchor=args.move_to_anchor, create=True,
+                                world_transform=init.world_transform, **layer)
+        from substrata import sidecars
+        sidecars.write_annotation_sidecar(target, {"plot_id": init.id})
+    new_set = colonylayer.layer_settings(target).get("workflow") == "derived"
+    r = colonylayer.derive_colonies(
+        seg, target, points, labels=pats, limit=args.limit,
+        use_predictions=args.use_predictions, prefix=f"{init.id}_colony" if new_set else None,
+        world_transform=init.world_transform)
+    rows = colonylayer.read_layer(target)
+    flagged = sum(1 for i in r["grown"] if rows[i]["flags"])
+    print(f"Grew {len(r['grown'])} colonies ({flagged} flagged for review) into {target}; "
+          f"{r['linked']} points linked")
+    if r["skipped"]:
+        print(f"{len(r['skipped'])} point(s) without a colony (listed in the sidecar).")
+
+
 def handle_orient(args):
     """Compute and apply scale and orientation, saving results to YAML.
 
@@ -6462,6 +6627,107 @@ def build_parser() -> argparse.ArgumentParser:
         help="Reset all paths to local (relative to project path).",
     )
 
+    # colonies (3-D coral colonies of an annotation set, grown with SAM2)
+    p_col = subparsers.add_parser(
+        "colonies",
+        help=(
+            "Coral colonies in 3-D, as the colony layer of an annotation set: grown in place at "
+            "its points (targeted annotations), or derived from them into a set of their own "
+            "(intercepts: linked to their colonies). SAM2 outlines in the main cameras' photos, "
+            "decided on the stratified cloud, a point classifier's vote."
+        ),
+    )
+    p_col.add_argument(
+        "--points", "--seeds", dest="points", required=True,
+        help="The annotation set (CSV): its own colonies (in place), or the points the colonies "
+             "are derived from (e.g. intercepts).",
+    )
+    how = p_col.add_mutually_exclusive_group()
+    how.add_argument(
+        "--in-place", dest="in_place", action="store_true",
+        help="Grow each row's colony at its point (default unless the set is intercepts or image "
+             "points).",
+    )
+    how.add_argument(
+        "--derive", dest="derive", action="store_true",
+        help="Derive a set of colonies from the points: <id>.annos/<id>_colonies[_<tag>].csv "
+             "(default for intercepts and image points).",
+    )
+    how.add_argument(
+        "--into", "--output", dest="into", default=None, metavar="CSV",
+        help="Derive the colonies into this set (made if missing; an existing set needs a colony "
+             "layer, e.g. targeted annotations grown in place).",
+    )
+    p_col.add_argument(
+        "--labels", "--seed-labels", dest="labels", nargs="+", default=None, metavar="PATTERN",
+        help="Only points whose label matches (fnmatch patterns), e.g. 'CS*' (default: every row; "
+             "derived: every labelled row).",
+    )
+    p_col.add_argument(
+        "--use-predictions", dest="use_predictions", action="store_true",
+        help="Rows without a label use their pred_label.",
+    )
+    p_col.add_argument(
+        "--move-to-anchor", dest="move_to_anchor", action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Accepting a colony moves its point to the colony's anchor (its own position is kept "
+             "in the layer). Default: off in place (e.g. to keep a sampling position), on for a "
+             "derived set; stored in the sidecar.",
+    )
+    p_col.add_argument(
+        "--regrow", dest="regrow", action="store_true",
+        help="In place: grow unreviewed colonies (status auto) again.",
+    )
+    p_col.add_argument(
+        "--link-only", dest="link_only", action="store_true",
+        help="Only link the points to the colonies they lie on (--into), and the colonies' labels "
+             "from them; nothing is grown.",
+    )
+    p_col.add_argument(
+        "--relink", dest="relink", action="store_true",
+        help="Work out the links made before (manual_id_conf colony) again.",
+    )
+    p_col.add_argument(
+        "--export-wide", dest="export_wide", default=None, metavar="CSV",
+        help="Write the colonies of the set (--points, or --into) with their annotations' labels "
+             "and positions as one CSV, and stop.",
+    )
+    p_col.add_argument(
+        "--camera-groups", dest="camera_groups", nargs="+", default=None, metavar="GROUP",
+        help="Camera groups (or fnmatch patterns) whose photos are used. Default: the "
+             "project YAML's main_camera_groups, else the main camera type.",
+    )
+    p_col.add_argument(
+        "--classifier", dest="classifier", default=None,
+        help="Point classifier (.pt) that votes on the colonies' labels (default: the project "
+             "YAML's 'classifier').",
+    )
+    p_col.add_argument(
+        "--no-classify", dest="no_classify", action="store_true",
+        help="No classifier vote.",
+    )
+    p_col.add_argument(
+        "--tag", dest="tag", default=None,
+        help="Derived: version name, <id>_colonies_<tag>.csv next to the others.",
+    )
+    p_col.add_argument(
+        "--limit", dest="limit", type=int, default=None, metavar="N",
+        help="Use the first N points only (a quick look).",
+    )
+    p_col.add_argument(
+        "--sam2-checkpoint", dest="sam2_checkpoint", default=None,
+        help="SAM2 checkpoint (default settings.SAM2_CHECKPOINT).",
+    )
+    p_col.add_argument(
+        "--photo-path-replace", dest="photo_path_replace", nargs=2, default=None,
+        metavar=("OLD", "NEW"),
+        help="Remap camera photo paths (substring OLD -> NEW).",
+    )
+    p_col.add_argument(
+        "--local", dest="local", action="store_true",
+        help="Reset all paths to local (relative to project path).",
+    )
+
     # segment (point-cloud segmentation via image-match classification)
     p_seg = subparsers.add_parser(
         "segment",
@@ -8940,6 +9206,7 @@ def main():
         "views": handle_views,
         "orient": handle_orient,
         "segment": handle_segment,
+        "colonies": handle_colonies,
         "colors": handle_colors,
         "firefish": handle_firefish,
         "cams2video": handle_cams2video,

@@ -226,6 +226,97 @@ substrata segment --tag v2 --cell-size 0.10
 substrata segment --from-points <id>.annos/<id>_seg_v2_points.csv --full-ply
 ```
 
+## Colonies
+
+Coral colonies in 3-D, for colony counts, positions and sizes. Colonies are kept as the **colony layer** of an
+annotation set (`colonylayer.py`): one colony per row, keyed by the row's id. There are two ways to use it.
+
+- **In place** (targeted annotations: one point per colony, e.g. corals scored one by one, or sequenced colonies):
+  each row's colony is grown at its point. Colonies found later by hand (substrata-explore) are added as new rows.
+  Accepting a colony can move its point to the colony's anchor (`--move-to-anchor`); the point's own position and photo
+  stay in the layer, so it can be put back. This is off by default, e.g. to keep where a colony was sampled.
+- **Derived** (from a sampling set: intercepts, or random image points): a set of colonies of its own, one row per
+  colony at its anchor, grown from the points (`--labels 'CS*'` keeps the coral ones). The points are never moved;
+  each is linked to the colony it lies on with `match-annotations`' columns (`manual_id`, `manual_id_conf` = `colony`,
+  the point set's sidecar `matched_to`), so the match tab and `match-annotations --export-labels` read the links. A
+  colony's label is the most common label of its linked points, unless it was set by hand. Links made before (by
+  `match-annotations` or the match tab) are kept. With `--into`, the colonies go into an existing set with a layer,
+  e.g. targeted annotations grown in place: points on one of its colonies are only linked, and only the others grow
+  new colonies, added as rows.
+
+The default follows the set's sidecar type: intercepts and image points are derived, other sets are grown in place.
+Running it again only does what is new; colonies that have been reviewed are never grown again.
+
+Each colony is grown from its point (the seed):
+
+1. the cloud around the seed (a 1 m box, enlarged up to 2 m while the colony reaches its edge) is read from the
+   stratified PLY at about 1.5 mm spacing (stratify the cloud first: `substrata stratify`);
+2. the most relevant photos of the main cameras where the seed is visible (spread in viewing direction) are prompted
+   with SAM2 at the seed; of SAM2's three masks per photo, each photo keeps the one that agrees best with the other
+   photos in 3-D;
+3. photos are added until each part of that colony is seen by three, and every photo is prompted again with points
+   spread over the colony as it projects there;
+4. a cloud point belongs to the colony when it is inside the mask in at least half of the photos that see it, and the
+   colony is the piece connected (1 cm) to the seed;
+5. a point classifier (`--classifier`, else the project's `classifier`) classifies 40 points spread over the colony,
+   each in its two nearest photos; the vote gives a label, the label's share and the share of coral classes.
+
+Each colony's **agreement** is how well each photo's mask matches the other photos (IoU on the points it sees,
+leave-one-out): low agreement means an unclear outline (touching colonies, fission, a part vs the whole).
+
+Review **flags** (`flags`):
+
+- **from the colony:** `views_disagree` (agreement below 0.8); `not_coral` (the vote's coral share below 0.7: not a
+  colony, or SAM2 outlined the wrong object); `mixed_label` (the label's share below 0.6: perhaps two colonies merged);
+  `truncated` (the colony reaches the edge of the 2 m box); `no_colony` (the point grew none; `note` says why);
+  `overgrown` (still at the 2 m box's edge and mostly covering colonies already found: the outline spread over its
+  neighbours and the reef. A derived one is added `rejected`, and no point is linked to it; in place it is only
+  flagged, to grow again with clicks).
+- **from the set:** `same_colony:<id>` (two rows on one colony: a duplicate, a fission, or two touching colonies in one
+  outline); `label_vs_vote` (the row's label is one of the classifier's classes, and not its vote); `points_disagree`
+  (linked points have other labels); `orphan` (the row is gone from the annotation CSV).
+
+The photos are those of `--camera-groups` (e.g. `photos_PGRAM01 photos_PGRAM02`), else the project YAML's
+`main_camera_groups`, else the cameras of the main camera type (the type that sees the points best).
+
+Files next to the annotation CSV `<stem>.csv` (whose `x, y, z` change only when a point is moved to its anchor, and
+whose rows are added to only for new colonies):
+
+- `<stem>.colonies.csv`: one row per colony. It holds `status` (`auto`, `edited`, `accepted`, `rejected`), `flags`,
+  `fragment_of` (for colonies split by fission, set in review), `note`, `seed_id` and `moved`. It also holds
+  `agreement`, `n_views` / `views`, and the classifier's vote (`vote_label`, `vote_share`, `vote_n`, `coral_share`,
+  `votes`). The sizes are `planar_area_m2` (the outline on the colony's best-fit plane), `topdown_area_m2`,
+  `max_diameter_m`, `height_m`, `n_points`, `truncated` and `anchor_edge_m`. The positions are the anchor (the colony
+  point farthest from its edge), the centroid (`centroid_on_colony`) and the point's own position and photo
+  (`annot_*`). For linked points: `point_labels` and `derived_label`.
+- `<stem>.colonies.npz`: each colony's points (`colonylayer.load_colony_points`).
+- the sidecar's `colonies:` section: the workflow, `move_to_anchor`, the classifier and its classes, metres per unit,
+  the linked point sets, camera groups, settings (`settings.COLONY_*`) and the points without a colony.
+
+`--export-wide CSV` writes the colonies with their annotations' labels and positions as one CSV, for analysis. About
+3–10 s per colony on an RTX 4080 (61 MP photos).
+
+Usage: `substrata colonies --points CSV [--in-place | --derive | --into CSV] [--labels PATTERN ...]
+[--use-predictions] [--move-to-anchor | --no-move-to-anchor] [--regrow] [--link-only] [--relink] [--export-wide CSV]
+[--camera-groups GROUP ...] [--classifier PT] [--no-classify] [--tag NAME] [--limit N] [--sam2-checkpoint PT]
+[--photo-path-replace OLD NEW]`
+
+```bash
+# Targeted coral annotations: each one's colony, the points moved to the anchors on acceptance
+substrata colonies --points <id>.annos/<id>_corals.csv --move-to-anchor \
+    --camera-groups photos_PGRAM01 photos_PGRAM02
+
+# The coral intercepts into those colonies: intercepts on one are linked, the others grow new ones
+substrata colonies --points <id>.annos/<id>_slope_intercepts.csv --labels 'CS*' \
+    --into <id>.annos/<id>_corals.csv
+
+# Colonies of their own from the coral intercepts (<id>_colonies.csv), a quick look at the first 20
+substrata colonies --points <id>.annos/<id>_slope_intercepts.csv --labels 'CS*' --limit 20 --tag test
+
+# One table for analysis
+substrata colonies --points <id>.annos/<id>_corals.csv --export-wide corals_colonies.csv
+```
+
 ## Color calibration
 
 Run color calibration from the project's ColorChecker marker positions, save a QC PDF, and store the affine color correction (matrix + offset) in the project YAML as `color_correction`. The YAML is updated in place: only that key changes, and comments and relative paths are kept; the fit's RMS residual (`fit_rmse`, RGB units over the fitted patches), the number of patches fitted (`fit_patches`) and its colour space (`fit_space`: sRGB 0-255) are recorded with it and shown in the PDF's summary page. Use `--no-save-yaml` to only write the PDF. The PLY is always loaded in full when `--input` is given (never stream-decimated).
@@ -791,6 +882,8 @@ substrata predict --image-dir auv_frames --classifier point_classifier.pt --gsd-
 ## Match annotations
 
 Match random point annotations (e.g. a point-intercept CSV) to manual annotations of the same object (e.g. colony annotations in `<id>.annos/<id>_ann.csv`). Without `--manual`, the manual set is the `--random` sidecar's `matched_to`, else the project YAML's `annotations:`. Only random points whose label starts with `--label-prefix` (default `CS`, hard corals; comma-separated list allowed, `''` for all) are considered, and only cameras are loaded (not the point cloud).
+
+When the manual set has been grown in place with `substrata colonies` (and the plot has a stratified cloud), `substrata colonies --points <random CSV> --into <manual CSV>` links the points by 3-D membership instead: each point is linked to the colony whose points it lies on, in the same columns (`manual_id_conf` = `colony`). Links made here are kept.
 
 For each random point, the nearest manual annotations within `--max-dist` (default 1 m, up to `--max-candidates`, default 5) are candidates. SAM2 runs two tests per candidate:
 

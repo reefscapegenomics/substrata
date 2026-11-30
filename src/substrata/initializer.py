@@ -72,6 +72,10 @@ class ProjectInitializer:
         self.firefish_depth_sensor_offset = None
         # Water level (tide) applied to FireFish depths (record only)
         self.firefish_water_level = None
+        # Camera groups of the plot's main survey photos (e.g. [photos_PGRAM01,
+        # photos_PGRAM02]; Camera.group names or fnmatch patterns), used by
+        # `substrata colonies`; None: decided per command
+        self.main_camera_groups = None
 
         self.pcd = None
         self.cams = None
@@ -154,6 +158,7 @@ class ProjectInitializer:
         baseline_id: "ton_tof_60m_20221012"  # optional, timepoint whose frame is used
         baseline_transform:  # optional, 4x4: this plot's ORIG -> baseline's ORIG
         - [...]
+        main_camera_groups: [photos_PGRAM01, photos_PGRAM02]  # optional
 
         ``parent_transform`` links the raw (orig) frames of the two models,
         including any scale difference, so points move between them exactly
@@ -169,6 +174,11 @@ class ProjectInitializer:
         stands alone. When the baseline is re-oriented the cache goes stale
         (see :meth:`world_transform_is_stale`; ``substrata baseline --update``
         refreshes it).
+
+        ``main_camera_groups`` names the camera groups (``Camera.group``, or fnmatch
+        patterns) of the plot's main survey photos, e.g. both bodies of a stereo
+        rig; commands that work on those photos only (``substrata colonies``) use
+        them when given no ``--camera-groups``.
 
         ``path`` is the folder relative file names are taken from. Without it,
         or when it does not exist (the project was moved), the YAML's own
@@ -250,6 +260,10 @@ class ProjectInitializer:
         self.firefish_water_level = _parse_optional_float(
             yaml_config.get("firefish_water_level")
         )
+        groups = yaml_config.get("main_camera_groups")
+        if groups is not None:
+            groups = [groups] if isinstance(groups, str) else groups
+            self.main_camera_groups = [str(g) for g in groups]
         ff_offset = yaml_config.get("firefish_depth_sensor_offset")
         if ff_offset is not None:
             self.firefish_depth_sensor_offset = [float(v) for v in ff_offset]
@@ -601,6 +615,10 @@ class ProjectInitializer:
         if self.firefish_depth_sensor_offset is not None:
             config["firefish_depth_sensor_offset"] = _as_flow_sequence(
                 [float(v) for v in self.firefish_depth_sensor_offset]
+            )
+        if self.main_camera_groups is not None:
+            config["main_camera_groups"] = _as_flow_sequence(
+                [str(g) for g in self.main_camera_groups]
             )
         if self.color_correction is not None:
             config["color_correction"] = {

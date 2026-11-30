@@ -72,6 +72,14 @@ CAMERA_TARGET_SEARCH_RADIUS = 0.003
 CAMERA_TARGET_MAX_SEARCH_RADIUS = 0.03
 DEFAULT_REPROJECTION_THRESHOLD_UNCERTAIN = 0.01
 DEFAULT_REPROJECTION_THRESHOLD_DISCARD = 0.5
+# segment / predict view choice: only query points within this distance (world units, metres) of a camera are
+# projected into it (a spatial pre-filter; views farther away never win on relevance). None = project all points.
+SEGMENT_MAX_VIEW_DISTANCE = 12.0
+# segment / predict occlusion test of the kept views: "zbuffer" (coarse depth buffer per camera, numpy; fast) or
+# "raymarch" (pcd.get_intercept per view: ~30 ms each, days for millions of views)
+SEGMENT_OCCLUSION_METHOD = "zbuffer"
+SEGMENT_ZBUFFER_CELL_PX = 24        # depth-buffer cell (photo px)
+SEGMENT_ZBUFFER_POINTS = 20_000_000  # cloud subsample rendered into the depth buffers
 
 DEFAULT_DEPTH_ACCURACY_THRESHOLD = 0.3
 FIREFISH_DEPTH_ALTITUDE_OUTLIER_THRESHOLD = 4.0
@@ -491,6 +499,36 @@ SAM2_MODEL_CFG = "configs/sam2.1/sam2.1_hiera_l.yaml"
 # Images are downscaled to this max dimension before SAM2 embedding (SAM2
 # resizes to 1024 px internally anyway, so this only saves decode/upsample time).
 SAM2_MAX_IMAGE_DIM = 2048
+
+# --- Colonies (substrata colonies; colonies.py) --------------------------------
+# A colony is the cloud points inside SAM2's mask in most of the photos that see
+# them. Distances in metres.
+COLONY_PATCH_HALF_M = 0.5  # cloud read around a seed (a 1 m box) ...
+COLONY_MAX_PATCH_HALF_M = 1.0  # ... grown up to a 2 m box while the colony reaches its edge
+COLONY_POINT_SPACING_MM = 1.5  # stratified detail read (coarsest round this dense)
+COLONY_INITIAL_VIEWS = 6  # most relevant photos where the seed is visible
+COLONY_MAX_VIEWS = 10  # views added until each colony part is seen by MIN_SEEN
+COLONY_MIN_SEEN = 3
+COLONY_MIN_VIEW_ANGLE_DEG = 8.0  # initial views differ this much in direction
+COLONY_VIEW_GAIN = 0.05  # a view is added if it sees this share of the under-seen
+COLONY_VISIBILITY_TOL_M = 0.01  # z-buffer depth tolerance
+COLONY_LINK_M = 0.01  # colony points closer than this are one piece
+COLONY_SEED_ON_COLONY_M = 0.03  # the seed's piece must come this close to the seed
+COLONY_PROMPT_POINTS = 6  # SAM2 prompt points per photo in the second round
+COLONY_PREFER_LARGER = 0.05  # a larger mask wins within this agreement of the best
+COLONY_IMAGE_MAX_PX = 1024  # photos read at about SAM2's own input size (it works at 1024)
+COLONY_ENCODING_CACHE = 24  # SAM2 image encodings kept (GPU, ~16 MB each)
+COLONY_CLASSIFY_POINTS = 40  # points classified per colony (point classifier)
+COLONY_CLASSIFY_VIEWS = 2  # nearest views each classified point is read from
+COLONY_CORAL_CLASSES = ("CORAL*", "CS*")  # classifier classes counted as coral
+COLONY_ABSORB_M = 0.005  # a seed this close to a found colony joins it
+COLONY_ON_COLONY_M = 0.01  # a point (e.g. an intercept) this close to a colony's points lies on it
+# review flags: below these, a colony is flagged for review
+COLONY_MIN_AGREEMENT = 0.8  # mean view agreement (leave-one-view-out IoU)
+COLONY_MIN_CORAL_SHARE = 0.7
+COLONY_MIN_LABEL_SHARE = 0.6
+COLONY_AREA_CELL_M = 0.005  # raster cell of the planar / top-down areas
+COLONY_PLANE_RING_M = 0.1  # planar area: the plane of the colony and the surface this close to it
 
 # --- match-annotations (random points -> manual colony annotations) -----------
 MATCH_LABEL_PREFIX = "CS"  # random-point label prefix(es) considered for matching

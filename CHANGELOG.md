@@ -5,6 +5,59 @@ checks it at start-up.
 
 ## 0.2.0.dev2 (unreleased)
 
+### 27 November 2026: colonies as a layer of annotation sets
+
+- **Colony layer** (`colonylayer.py`): colonies are kept with an annotation set, one per row (keyed by its id), in
+  `<stem>.colonies.csv` (status, flags, sizes, vote, anchor, centroid, the row's own position and photo) and
+  `<stem>.colonies.npz` (the points), with settings in the sidecar's `colonies:` section. This replaces the separate
+  colonies CSV (`type: colonies`, colony columns inside, `<stem>.points.npz`), which was never released.
+  - **In place** (targeted annotations, e.g. corals scored one by one or sequenced colonies): `segment_in_place` grows
+    each row's colony at its point, writing as it goes; `add_colony_rows` adds colonies found by hand as new rows (the
+    set's next id).
+  - **Moving points:** `set_status` with `accepted` moves a point to its colony's anchor when the set has
+    `move_to_anchor`; rejecting it, or `restore_positions`, puts it back with its photo.
+  - **Derived** (sampling sets: intercepts, image points): `derive_colonies` grows a set of colonies of its own, or
+    into a set grown in place. `link_points` links the points to the colony they lie on with `match-annotations`'
+    columns (`manual_id`, `manual_id_conf = colony`, `matched_to`), keeping links made before.
+    `derive_labels` labels colonies from their linked points (a label set by hand is kept).
+  - **The set's flags:** `same_colony:<id>` (two rows on one colony), `label_vs_vote`, `points_disagree`, `orphan`;
+    `no_colony` for a point that grew none.
+  - **Overgrown outlines:** a colony still at the edge of the largest box that mostly covers colonies already found
+    is flagged `overgrown`. Derived, it is added `rejected` and gets no links. On sa3_40m (467 colonies derived from
+    coral intercepts), 6 of the 7 colonies at the box edge covered 1–8 colonies found before them.
+  - **Export:** `layer_table` / `export_wide` give one table for analysis.
+- **`substrata colonies`**:
+  - new options: `--points` (was `--seeds`), `--in-place` / `--derive` / `--into`, `--labels` (was
+    `--seed-labels`), `--move-to-anchor`, `--regrow`, `--link-only`, `--relink`, `--export-wide`;
+  - the default follows the sidecar type (intercepts and image points: derived);
+  - running it again does only what is new, and reviewed colonies are never grown again (`--overwrite` is gone).
+- `settings.COLONY_ON_COLONY_M` (1 cm): a point this close to a colony's points lies on it.
+
+### 26 November 2026: coral colonies
+
+- **`substrata colonies`** (`colonies.py`): coral colonies in 3-D from seed points (e.g. the coral intercepts). Each
+  colony is outlined by SAM2 in the main cameras' photos and decided on the stratified cloud by agreement between the
+  photos; a point classifier labels it (a vote over 40 points: label, its share, the share of coral). One row per
+  colony at its anchor (`<id>.annos/<id>_colonies.csv`, labels left for review) with its sizes (planar and top-down
+  area, maximum diameter, height), its agreement between photos and review flags (`views_disagree`, `not_coral`,
+  `mixed_label`, `truncated`). Seeds on a colony already found join it. (Kept since 27 November as a colony layer.)
+  Settings: `settings.COLONY_*`. On 29 test colonies of sa3_40m (seeds: coral intercepts and close-up targets) the
+  label matched the seed's in 27; of the other two, one was not coral (coral share 0.17) and one was split between two
+  coral classes (label share 0.47); every outline judged wrong by eye had an agreement below 0.8.
+- **Interactive speed** (`ColonySegmenter`): photos read at SAM2's input size (~1024 px); SAM2 encodings and decoded
+  photos kept between colonies; the line of sight tested only for the seed when choosing photos; the cloud read in a
+  1 m box, enlarged to 2 m only while the colony reaches its edge; a colony grown again with corrections
+  (`session=`) reruns only the second round. On sa3_40m: a new colony ~1–3 s (was ~10 s), a correction ~0.5 s.
+- **Colonies ready before they are asked for**: `ColonySegmenter.prepare(seed, stop=)` reads the cloud and the first
+  photos around a seed, encodes them and grows the colony, leaving the session of the colony under correction alone;
+  `segment()` at that seed then returns it at once. `stop()` ends it between photos. `segment(..., classify="later")`
+  keeps the classifier's inputs in `pending_vote` for `vote()` later (`colonylayer.set_vote()` writes it, with its
+  `not_coral` / `mixed_label` flags).
+- **Planar area** is measured on the plane of the colony and the surface within 10 cm of it
+  (`settings.COLONY_PLANE_RING_M`), so a colony's size does not depend on how much cloud was read around it.
+- **Project YAML `main_camera_groups`**: the camera groups of the plot's main survey photos (e.g.
+  `[photos_PGRAM01, photos_PGRAM02]`), used by `substrata colonies` when not given `--camera-groups`.
+
 ### 24–25 November 2026: package review
 
 A review of the whole package (calculations checked on synthetic data with known answers; every fix below has a test
