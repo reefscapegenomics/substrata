@@ -367,6 +367,9 @@ class Segmentation:
             into each query's prediction (point-feature classifiers).
         query_agreement: optional ``(Nq,)`` float weight share of those views
             whose own label is the fused one (1 = all views agree).
+        cell_size: optional query spacing in metres (the sidecar's
+            ``segmentation.cell_size`` when read with :meth:`from_annotations`);
+            used by :meth:`to_patch_annotations`.
     """
 
     query_coords: np.ndarray
@@ -379,6 +382,7 @@ class Segmentation:
     query_px: Optional[np.ndarray] = None
     query_n_views: Optional[np.ndarray] = None
     query_agreement: Optional[np.ndarray] = None
+    cell_size: Optional[float] = None
     _tree: Any = field(default=None, repr=False, compare=False)
     _codes: Any = field(default=None, repr=False, compare=False)
 
@@ -488,9 +492,8 @@ class Segmentation:
             qc = qc @ wt[:3, :3].T + wt[:3, 3]
         ql = np.array(labels, dtype=object)
         codebook = sorted(set(labels))
-        hex_colors = (
-            sidecars.read_annotation_sidecar(csv_path).get("segmentation") or {}
-        ).get("colors") or {}
+        seg_meta = sidecars.read_annotation_sidecar(csv_path).get("segmentation") or {}
+        hex_colors = seg_meta.get("colors") or {}
         colors = build_label_colors(
             codebook, {k: _parse_hex(v) for k, v in hex_colors.items()}
         )
@@ -502,6 +505,8 @@ class Segmentation:
                            if "pred_n" in col else None),
             query_agreement=(np.array(agree, dtype=float)
                              if "pred_agreement" in col else None),
+            cell_size=(float(seg_meta["cell_size"]) if seg_meta.get("cell_size")
+                       else None),
         )
 
     def hex_colors(self) -> Dict[str, str]:
@@ -588,7 +593,8 @@ class Segmentation:
         return np.clip(out, 0.0, 1.0)
 
     def to_annotations(
-        self, world_transform: Optional[np.ndarray] = None, id_prefix: str = "seg"
+        self, world_transform: Optional[np.ndarray] = None, id_prefix: str = "seg",
+        indices: Optional[np.ndarray] = None,
     ):
         """The classified query points as an annotation set.
 
@@ -605,6 +611,8 @@ class Segmentation:
             world_transform: The 4x4 transform of the frame the query points are
                 in (``pcd.world_transform``), to also store orig coords.
             id_prefix: Prefix of the annotation ids (e.g. the project id).
+            indices: Only these query points (e.g. a random sample of cells per
+                class); ids keep their query index.
 
         Returns:
             An :class:`~substrata.annotations.Annotations`.
@@ -612,9 +620,10 @@ class Segmentation:
         from substrata.annotations import Annotation, Annotations
 
         anns = Annotations()
-        for i, (xyz, label, conf) in enumerate(
-            zip(self.query_coords, self.query_labels, self.query_conf)
-        ):
+        pick = range(len(self.query_labels)) if indices is None else np.asarray(indices, dtype=np.int64)
+        for i in pick:
+            i = int(i)
+            xyz, label, conf = self.query_coords[i], self.query_labels[i], self.query_conf[i]
             if not label:
                 continue
             ann = Annotation(np.asarray(xyz, float), id=f"{id_prefix}_{i}")
@@ -636,6 +645,171 @@ class Segmentation:
         if world_transform is not None and not np.allclose(
             world_transform, np.eye(4)
         ):
+            anns.reverse_transform(world_transform)
+        return anns
+
+    def surface_grid(self, cell_size: Optional[float] = None):
+        """The query points of a top-down grid segmentation as a height grid.
+
+        For ``segment --sampling xy_grid`` (one query point per ``cell_size`` XY
+        cell, world frame, z up): each point is put in its cell
+        (``floor(xy / cell_size)``; the highest if a cell has several).
+
+        Args:
+            cell_size: Grid cell (m); default :attr:`cell_size`, else
+                ``settings.DEFAULT_SEG_CELL_SIZE``.
+
+        Returns:
+            tuple: ``(z, (iy, ix), (i0, j0), cell_size)``: the (ny, nx) height grid
+            (NaN = no query point), each query point's row and column, the grid
+            origin in cells (cell ``[0, 0]`` spans x ``i0 * cell_size`` ...), and
+            the cell size used.
+        """
+        from substrata import settings
+
+        cs = float(cell_size or self.cell_size or settings.DEFAULT_SEG_CELL_SIZE)
+        qc = np.asarray(self.query_coords, dtype=float)
+        ix = np.floor(qc[:, 0] / cs).astype(np.int64)
+        iy = np.floor(qc[:, 1] / cs).astype(np.int64)
+        i0, j0 = int(ix.min()), int(iy.min())
+        ix -= i0
+        iy -= j0
+        z = np.full((int(iy.max()) + 1, int(ix.max()) + 1), -np.inf)
+        np.maximum.at(z, (iy, ix), qc[:, 2])
+        z[~np.isfinite(z)] = np.nan
+        return z, (iy, ix), (i0, j0), cs
+
+    def query_tpi(
+        self,
+        window_m: float = 0.55,
+        cell_size: Optional[float] = None,
+        min_valid: float = 0.7,
+    ) -> np.ndarray:
+        """Topographic position index of each query point of a top-down grid segmentation.
+
+        :func:`~substrata.measurements.tpi_grid` on :meth:`surface_grid`: each
+        cell's height minus the mean height of the other cells in a square window
+        of about ``window_m`` (rounded to an odd number of cells, at least 3),
+        whatever their class. Summarised by ``query_labels`` it gives, per class,
+        how far its surface stands above (or sits below) its surroundings, with
+        no colonies or patches needed. A window well above the size of the
+        objects measures their height above their surroundings; a much larger
+        one also picks up the terrain they sit on.
+
+        Args:
+            window_m: Window side (m).
+            cell_size: Grid cell (m); see :meth:`surface_grid`.
+            min_valid: Smallest share of filled cells in the window (else NaN).
+
+        Returns:
+            (Nq,) TPI in the height unit (m), aligned with :attr:`query_labels`.
+        """
+        from substrata import measurements
+
+        z, (iy, ix), _, cs = self.surface_grid(cell_size)
+        k = max(3, int(round(window_m / cs)))
+        k += 1 - k % 2
+        return measurements.tpi_grid(z, k, min_valid=min_valid)[iy, ix]
+
+    def to_patch_annotations(
+        self,
+        groups: Optional[Dict[str, str]] = None,
+        min_area_m2: float = 0.0,
+        cell_size: Optional[float] = None,
+        connectivity: int = 8,
+        world_transform: Optional[np.ndarray] = None,
+        id_prefix: str = "patch",
+    ):
+        """Connected patches of one class (or group of classes) as annotations.
+
+        For a top-down grid segmentation (``segment --sampling xy_grid``: one
+        query point per ``cell_size`` XY cell, the highest surface point, world
+        frame). Each query point is put back in its grid cell; cells of the same
+        class (after ``groups``) that touch (``connectivity`` 8: edges and
+        corners, 4: edges only) form a patch, e.g. a coral colony, or touching
+        colonies of one class. Each patch of at least ``min_area_m2`` becomes an
+        annotation ``<id_prefix>_<i>``:
+
+        - coords: the patch centroid, the mean x and y of its cells and the
+          median z of their surface points (world frame; ``orig_coords`` via
+          ``world_transform``);
+        - ``label``: the class or group;
+        - ``measurements["SA_in_cm2"]``: the patch area, cells x ``cell_size``²,
+          projected on the horizontal (XY) plane, so for :meth:`Annotations.
+          get_radius_from_2d_surface_area`. On a slope a surface parallel to the
+          slope covers ``cos(slope)`` of its own area (0.82 at 35 deg);
+        - ``meta_data["n_cells"]``: the number of cells;
+        - ``patch_cells`` / ``patch_cell_size`` (in memory, not saved): the
+          patch's query points (world frame) and the cell size, e.g. for
+          :func:`~substrata.visualizations.plane_angle_examples`.
+
+        Args:
+            groups: ``{class: group}``; only these classes are used, under their
+                group name (e.g. two classes merged into one group). ``None``:
+                every class, each on its own.
+            min_area_m2: Smallest patch kept (m²).
+            cell_size: Grid cell (m); default the segmentation's
+                :attr:`cell_size`, else ``settings.DEFAULT_SEG_CELL_SIZE``.
+            connectivity: 8 or 4.
+            world_transform: The 4x4 transform of the query points' frame
+                (``pcd.world_transform``), to also store orig coords.
+            id_prefix: Prefix of the annotation ids.
+
+        Returns:
+            An :class:`~substrata.annotations.Annotations`.
+        """
+        from scipy import ndimage
+
+        from substrata import settings
+        from substrata.annotations import Annotation, Annotations
+
+        cs = float(cell_size or self.cell_size or settings.DEFAULT_SEG_CELL_SIZE)
+        if connectivity not in (4, 8):
+            raise ValueError("connectivity must be 4 or 8")
+        labels = np.asarray(self.query_labels, dtype=object)
+        if groups is not None:
+            labels = np.array([groups.get(str(l)) for l in labels], dtype=object)
+        keep = np.array([l is not None and str(l) != "" for l in labels], dtype=bool)
+        qc = np.asarray(self.query_coords, dtype=float)[keep]
+        labels = labels[keep]
+        anns = Annotations()
+        if len(qc) == 0:
+            return anns
+        ix = np.floor(qc[:, 0] / cs).astype(np.int64)
+        iy = np.floor(qc[:, 1] / cs).astype(np.int64)
+        ix -= ix.min()
+        iy -= iy.min()
+        shape = (int(iy.max()) + 1, int(ix.max()) + 1)
+        structure = (np.ones((3, 3), bool) if connectivity == 8
+                     else ndimage.generate_binary_structure(2, 1))
+        n_out = 0
+        for name in sorted(set(labels)):
+            sel = np.flatnonzero(labels == name)
+            grid = np.zeros(shape, dtype=bool)
+            grid[iy[sel], ix[sel]] = True
+            lab, _ = ndimage.label(grid, structure=structure)
+            patch = lab[iy[sel], ix[sel]]
+            order = np.argsort(patch, kind="stable")
+            pid, starts = np.unique(patch[order], return_index=True)
+            ends = np.r_[starts[1:], len(order)]
+            for p_, a_, b_ in zip(pid, starts, ends):
+                members = sel[order[a_:b_]]
+                n_cells = len(np.unique(iy[members] * shape[1] + ix[members]))
+                area = n_cells * cs * cs
+                if p_ == 0 or area < min_area_m2:
+                    continue
+                pts = qc[members]
+                centre = np.array([pts[:, 0].mean(), pts[:, 1].mean(),
+                                   float(np.median(pts[:, 2]))])
+                ann = Annotation(centre, id=f"{id_prefix}_{n_out}")
+                ann.label = str(name)
+                ann.measurements["SA_in_cm2"] = float(area * 1e4)
+                ann.meta_data["n_cells"] = int(n_cells)
+                ann.patch_cells = pts.astype(np.float32)
+                ann.patch_cell_size = cs
+                anns.append(ann)
+                n_out += 1
+        if world_transform is not None and not np.allclose(world_transform, np.eye(4)):
             anns.reverse_transform(world_transform)
         return anns
 

@@ -1143,3 +1143,185 @@ def visualize_vector_dispersion(
                 "Install kaleido for image export: pip install kaleido"
             )
             return fig
+
+
+def plane_angle_examples(anns, n=4, ids=None, seed=0, path=None, max_points=60000, colony_color="#2a78d6",
+                         color_by="rgb", context_ply=None, context_rounds=None):
+    """Sanity check of plane angles: a few annotations, each as a plan view and a side view.
+
+    For annotations measured with ``get_plane_angles`` (``measurements
+    ["plane_coeffs"]``) on point clouds sampled around them (``simple_pcd``,
+    e.g. :meth:`~substrata.annotations.Annotations.get_point_cloud_by_radius`).
+    When an annotation has ``patch_cells`` (colonies from
+    :meth:`~substrata.segmentation.Segmentation.to_patch_annotations`), the
+    sampled points on the colony's cells (within half a cell, in XY) are drawn in
+    ``colony_color`` and the others grey, so it shows how much of the fit is the
+    colony and how much its surroundings. A point is on the colony when it lies
+    in one of its cells and within two cells of that cell's top surface in
+    height (points under a canopy count as surroundings):
+
+    - plan view: the sampled points in their own colours (``color_by="rgb"``,
+      when the cloud has colours; best with full-resolution neighbourhoods,
+      :meth:`~substrata.annotations.Annotations.load_stratified_neighborhoods`)
+      with the colony's outline, or coloured colony / other (``"colony"``) with
+      its cells as squares; the radius (circle) and ``coords`` (+); a 10 cm bar;
+    - side view: the points in the vertical plane through ``coords`` along the
+      fitted plane's dip, the fitted plane (red) and, with a ``reference_normal``
+      (:meth:`~substrata.annotations.Annotations.get_reference_normals`), the
+      reference surface (grey band).
+
+    The title gives the label, ``elevation``, ``elevation_rel`` and the share of
+    the sampled points on the colony.
+
+    Args:
+        anns: An :class:`~substrata.annotations.Annotations`.
+        n: Number of annotations (chosen at random unless ``ids``).
+        ids: Annotation ids to show.
+        seed: Random seed for the choice and the point subsample.
+        path: If given, the figure is saved there.
+        max_points: Points drawn per annotation (random subsample; the colony
+            share uses all of them).
+        colony_color: Colour of the colony's cells, outline and points.
+        color_by: ``"rgb"`` or ``"colony"`` for the plan view (see above).
+        context_ply: A stratified PLY (``substrata stratify``): the plan view then
+            shows the reef around each annotation (the whole view, full
+            resolution unless ``context_rounds``) in its own colours, not only the
+            sampled points, so the colony and its cells can be compared.
+        context_rounds: Detail level of the context (``None``: all rounds).
+
+    Returns:
+        The matplotlib figure.
+    """
+    from scipy.spatial import cKDTree
+
+    rng = np.random.default_rng(seed)
+    pool = [a for a in anns.data.values() if a.simple_pcd is not None
+            and len(a.simple_pcd.points) >= 3 and len(a.measurements.get("plane_coeffs") or []) == 4]
+    if ids is not None:
+        pick = [a for a in pool if a.id in set(ids)]
+    else:
+        pick = [pool[i] for i in rng.choice(len(pool), min(n, len(pool)), replace=False)] if pool else []
+    if not pick:
+        raise ValueError("no measured annotations with a sampled point cloud (run get_plane_angles first)")
+    fig, axs = plt.subplots(2, len(pick), figsize=(2.6 * len(pick), 5.4), squeeze=False)
+    sp_ctx = None
+    if context_ply is not None:
+        from substrata import stratified
+        sp_ctx = stratified.StratifiedPly(context_ply)
+        T_ctx = np.asarray(anns.world_transform if anns.world_transform is not None else np.eye(4), float)
+        s_ctx = float(abs(np.linalg.det(T_ctx[:3, :3])) ** (1.0 / 3.0)) or 1.0
+    for j, ann in enumerate(pick):
+        q = np.asarray(ann.coords, dtype=float)
+        X = np.asarray(ann.simple_pcd.points, dtype=float)
+        cells = getattr(ann, "patch_cells", None)
+        on = np.zeros(len(X), dtype=bool)
+        if cells is not None and len(cells):
+            cs = float(getattr(ann, "patch_cell_size", 0.05))
+            cel = np.asarray(cells, float)
+            d_, i_ = cKDTree(cel[:, :2]).query(X[:, :2], p=np.inf)
+            # on the colony: inside one of its cells (XY) and near that cell's top surface (not under a canopy)
+            on = (d_ <= cs / 2) & (np.abs(X[:, 2] - cel[np.minimum(i_, len(cel) - 1), 2]) <= 2 * cs)
+        share = on.mean() if len(X) else np.nan
+        k = rng.choice(len(X), min(len(X), max_points), replace=False)
+        Xs, ons = X[k], on[k]
+        a, b, c, d = (float(v) for v in ann.measurements["plane_coeffs"])
+        nrm = np.array([a, b, c]) / np.linalg.norm([a, b, c])
+        if nrm[2] < 0:
+            nrm = -nrm
+        patch_fp = ann.meta_data.get("footprint") == "patch"
+        rad = ann.radius if (ann.radius and not patch_fp) else float(np.max(np.linalg.norm(X[:, :2] - q[:2], axis=1)))
+        if patch_fp and cells is not None and len(cells):
+            rad = float(np.max(np.linalg.norm(np.asarray(cells, float)[:, :2] - q[:2], axis=1))) + cs
+        lim = 1.35 * rad
+        top = axs[0, j]
+        rgb = getattr(ann.simple_pcd, "colors", None)
+        use_rgb = color_by == "rgb" and rgb is not None and len(rgb) == len(X)
+        if use_rgb and sp_ctx is not None:   # the reef around it: a box of the view's size (and as high), own colours
+            o_c = np.asarray(ann.orig_coords, float); h_ = 1.5 * lim / s_ctx
+            rec = sp_ctx.query_box(o_c - h_, o_c + h_, rounds=context_rounds)
+            P = stratified.ply_xyz(rec).astype(float) @ T_ctx[:3, :3].T + T_ctx[:3, 3]
+            keep = (np.abs(P[:, 0] - q[0]) <= lim) & (np.abs(P[:, 1] - q[1]) <= lim)
+            P, C_ = P[keep], stratified.ply_rgb(rec)[keep].astype(float) / 255
+            if len(P) > 4 * max_points:
+                kk = rng.choice(len(P), 4 * max_points, replace=False); P, C_ = P[kk], C_[kk]
+            lo_, hi_ = np.percentile(C_, 1, axis=0), np.percentile(C_, 99, axis=0)
+            C_ = np.clip((C_ - lo_) / np.maximum(hi_ - lo_, 1e-6), 0, 1)
+            o_ = np.argsort(P[:, 2])                                     # top surface drawn last
+            top.scatter(P[o_, 0] - q[0], P[o_, 1] - q[1], s=0.3, c=C_[o_], lw=0, zorder=2, rasterized=True)
+        elif use_rgb:
+            cs_ = np.asarray(rgb, float)[k]
+            lo_, hi_ = np.percentile(cs_, 1, axis=0), np.percentile(cs_, 99, axis=0)
+            cs_ = np.clip((cs_ - lo_) / np.maximum(hi_ - lo_, 1e-6), 0, 1)
+            o_ = np.argsort(Xs[:, 2])                                    # top surface drawn last
+            top.scatter(Xs[o_, 0] - q[0], Xs[o_, 1] - q[1], s=0.6, c=cs_[o_], lw=0, zorder=2)
+        elif cells is not None and len(cells):
+            cc = np.asarray(cells, float) - q
+            inside = np.linalg.norm(cc, axis=1) <= rad
+            from matplotlib.collections import PatchCollection
+            g0 = np.floor(np.asarray(cells, float)[:, :2] / cs) * cs - q[:2]      # cell corners (grid in the world frame)
+            for sel, alpha in ((~inside, 0.15), (inside, 0.4)):
+                top.add_collection(PatchCollection([mpatches.Rectangle(xy, cs, cs) for xy in g0[sel]],
+                                                   facecolor=colony_color, edgecolor="none", alpha=alpha, zorder=1))
+        if use_rgb:
+            if cells is not None and len(cells):                      # the colony's cells: light fill + exact edges
+                from matplotlib.collections import LineCollection, PatchCollection
+                cel_ = np.floor(np.asarray(cells, float)[:, :2] / cs).astype(np.int64)
+                i0 = cel_.min(0) - 1
+                m_ = np.zeros(tuple((cel_.max(0) - i0 + 2)[::-1]), bool)
+                m_[cel_[:, 1] - i0[1], cel_[:, 0] - i0[0]] = True
+                top.add_collection(PatchCollection(
+                    [mpatches.Rectangle(((c0 + i0[0]) * cs - q[0], (r0 + i0[1]) * cs - q[1]), cs, cs)
+                     for r0, c0 in zip(*np.nonzero(m_))], facecolor=colony_color, edgecolor="none", alpha=0.18, zorder=3))
+                segs = []
+                for r0, c0 in zip(*np.nonzero(m_[1:, :] != m_[:-1, :])):    # horizontal edges between in / out cells
+                    y_ = (r0 + 1 + i0[1]) * cs - q[1]; x_ = (c0 + i0[0]) * cs - q[0]; segs.append([(x_, y_), (x_ + cs, y_)])
+                for r0, c0 in zip(*np.nonzero(m_[:, 1:] != m_[:, :-1])):    # vertical edges
+                    x_ = (c0 + 1 + i0[0]) * cs - q[0]; y_ = (r0 + i0[1]) * cs - q[1]; segs.append([(x_, y_), (x_, y_ + cs)])
+                top.add_collection(LineCollection(segs, colors=colony_color, linewidths=0.9, zorder=3.5))
+        if not use_rgb:
+            top.scatter(Xs[~ons, 0] - q[0], Xs[~ons, 1] - q[1], s=0.8, color="#6f6f6f", lw=0, zorder=2)
+            top.scatter(Xs[ons, 0] - q[0], Xs[ons, 1] - q[1], s=0.8, color=colony_color, lw=0, zorder=3)
+        if not patch_fp:
+            top.add_patch(mpatches.Circle((0, 0), rad, fill=False, ec="#c00", lw=0.8, zorder=4))
+        top.plot(0, 0, "+", color="#c00", ms=6, zorder=5)
+        top.plot([-lim * 0.9, -lim * 0.9 + 0.1], [-lim * 0.9] * 2, color="#1f1f1e", lw=1.5)
+        top.text(-lim * 0.9 + 0.05, -lim * 0.86, "10 cm", fontsize=5, ha="center", va="bottom")
+        top.set_aspect("equal"); top.set_xlim(-lim, lim); top.set_ylim(-lim, lim); top.set_xticks([]); top.set_yticks([])
+        el, er = ann.measurements.get("elevation"), ann.measurements.get("elevation_rel")
+        title = str(ann.label or ann.id)
+        if el is not None:
+            title += f"\nelev {el:.0f}°" + (f", rel {er:.0f}°" if er is not None else "")
+        if cells is not None:
+            title += f"\ncolony {100 * share:.0f}% of points"
+        top.set_title(title, fontsize=6.5)
+        h = nrm[:2] / max(np.linalg.norm(nrm[:2]), 1e-9)          # the plane's dip direction (horizontal)
+        side = axs[1, j]
+        us = (Xs[:, :2] - q[:2]) @ h
+        side.scatter(us[~ons], Xs[~ons, 2] - q[2], s=0.4, color="#6f6f6f", lw=0, zorder=2)
+        side.scatter(us[ons], Xs[ons, 2] - q[2], s=0.4, color=colony_color, lw=0, zorder=3)
+        u = np.linspace(-lim, lim, 2)
+        p0 = q - (nrm @ q + d / np.linalg.norm([a, b, c])) * nrm   # the plane's point nearest q
+        z_plane = (p0[2] - q[2]) - ((q[:2] - p0[:2]) @ nrm[:2] + u * (nrm[:2] @ h)) / nrm[2]
+        side.plot(u, z_plane, color="#c00", lw=1.2, zorder=4, label=f"plane {el:.0f}°" if el is not None else "plane")
+        if ann.reference_normal is not None:
+            r = np.asarray(ann.reference_normal, dtype=float)
+            r = r / np.linalg.norm(r) * (1 if r[2] >= 0 else -1)
+            side.plot(u, -(r[:2] @ h) * u / r[2], color="#cfcac0", lw=4, alpha=0.7, zorder=0,
+                      label=f"seabed {np.degrees(np.arccos(r[2])):.0f}°")
+        side.set_aspect("equal"); side.set_xlim(-lim, lim); side.set_ylim(-lim, lim); side.set_xticks([]); side.set_yticks([])
+        side.legend(fontsize=5, loc="lower left", frameon=False)
+    axs[0, 0].set_ylabel("plan view", fontsize=7)
+    axs[1, 0].set_ylabel("side view (along dip)", fontsize=7)
+    handles = [plt.Line2D([], [], marker="o", ls="", color=colony_color, ms=3),
+               plt.Line2D([], [], marker="o", ls="", color="#6f6f6f", ms=3),
+               plt.Line2D([], [], marker="s", ls="", color=colony_color, alpha=0.4, ms=5),
+               plt.Line2D([], [], color="#c00", lw=0.8)]
+    if color_by == "rgb":
+        handles[2] = plt.Rectangle((0, 0), 1, 1, fc=colony_color, alpha=0.3, ec=colony_color)
+    fig.legend(handles, ["points on the colony (side view)", "other points in the sphere",
+                         "colony's 5 cm cells (segmentation patch)", "sampling sphere (same area as the patch)"],
+               loc="lower center", ncol=4, fontsize=6, frameon=False)
+    fig.tight_layout(rect=(0, 0.04, 1, 1))
+    if path:
+        fig.savefig(path, dpi=200)
+    return fig

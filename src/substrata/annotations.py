@@ -1462,6 +1462,40 @@ class Annotations:
 
     get_radius_from_2D_surface_area = get_radius_from_2d_surface_area  # deprecated alias (renamed 2026-11-25)
 
+    def get_reference_normals(
+        self, source_pcd: Any, window_m: float = 8.0, cell_m: float = 0.25
+    ) -> None:
+        """Set each annotation's ``reference_normal``: the seabed slope around it.
+
+        The normal of the top surface of ``source_pcd`` smoothed over ``window_m``
+        (:func:`~substrata.measurements.smoothed_surface_normals`), at the
+        annotation's ``coords``. With a window well above the size of what is
+        measured (colonies, boulders), it is the slope of the ground, independent
+        of the radius the annotations' own point clouds are sampled with.
+        :func:`~substrata.measurements.get_plane_angles` (``measure_all``) then
+        also reports ``elevation_rel``, ``azimuth_rel`` and ``slope``.
+
+        ``source_pcd`` and ``coords`` must be in the same metric, z-up frame (the
+        world frame after ``orient``), as for :meth:`get_point_cloud_by_radius`.
+        Annotations outside the cloud's extent keep ``reference_normal`` None.
+
+        Args:
+            source_pcd: Point cloud (anything with ``points``).
+            window_m: Smoothing window (m): the scale of "the slope".
+            cell_m: Elevation-model cell (m).
+        """
+        from substrata import measurements
+
+        anns = list(self.data.values())
+        if not anns:
+            return
+        xy = np.array([np.asarray(a.coords, dtype=float)[:2] for a in anns])
+        normals = measurements.smoothed_surface_normals(
+            source_pcd, xy, window_m=window_m, cell_m=cell_m
+        )
+        for ann, n in zip(anns, normals):
+            ann.reference_normal = None if np.isnan(n).any() else n
+
     def get_min_radius(self) -> float:
         """Return the minimum ``radius`` across all annotations that have one set.
 
@@ -1622,6 +1656,160 @@ class Annotations:
         logger.info(
             f"Loaded undecimated neighborhoods for {len(neighborhoods)} annotations"
         )
+
+    def load_stratified_neighborhoods(
+        self,
+        ply_filepath: str,
+        radius: Optional[float] = None,
+        rounds: Optional[int] = None,
+        cylinder: bool = False,
+        progress: bool = True,
+        footprint: str = "radius",
+        z_band: Optional[float] = None,
+        cell_size: Optional[float] = None,
+        cell_window: int = 1,
+    ) -> None:
+        """Full-resolution neighbourhoods from a stratified PLY (``substrata stratify``).
+
+        As :meth:`load_undecimated_neighborhoods` (``simple_pcd`` = the points
+        within ``radius`` of each annotation, with colours and normals, in the
+        frame of ``coords``), but reading only the clusters of the stratified PLY
+        that the neighbourhoods overlap (``StratifiedPly.clusters_in_box``), each
+        cluster once for all the annotations it serves, instead of scanning the
+        whole file. ``rounds`` reads a uniform subsample (fewer rounds: sparser;
+        default all: full resolution).
+
+        Args:
+            ply_filepath: The stratified PLY (with its ``.strat.npz`` index).
+            radius: Radius in metres (the frame of ``coords``); ``None``: each
+                annotation's ``radius`` (e.g. from
+                :meth:`get_radius_from_2d_surface_area`).
+            rounds: Detail level (``None``: all rounds).
+            cylinder: A vertical cylinder (XY distance in the frame of
+                ``coords``) instead of a sphere.
+            progress: Show a progress bar over the clusters read.
+            footprint: ``"radius"`` (a sphere or cylinder of ``radius``) or
+                ``"patch"``: a top-down cookie-cutter of the annotation's own
+                cells (``patch_cells``, from :meth:`~substrata.segmentation.
+                Segmentation.to_patch_annotations`): the points whose XY falls in
+                one of its ``patch_cell_size`` cells, so the colony's outline
+                instead of a circle of its area. ``radius`` is then not needed;
+                annotations without cells keep the radius footprint. Sets
+                ``meta_data["footprint"]``.
+            z_band: With ``"patch"`` / ``"cell"``: keep only points within
+                ``z_band`` (m) of their cell's top surface (the cell's z), e.g. to
+                leave out the ground under a table's canopy. ``None``: the whole
+                column (bounded at 1 m for the read).
+            cell_size: With ``footprint="cell"``: the grid cell (m). ``"cell"``
+                cuts out the column of the annotation's own grid cell
+                (``floor(xy / cell_size)``, e.g. a cell of a top-down grid
+                segmentation, :meth:`~substrata.segmentation.Segmentation.
+                to_annotations`), its top at the annotation's z.
+            cell_window: With ``footprint="cell"``: the column of a square of
+                ``cell_window`` x ``cell_window`` cells centred on the annotation's
+                cell (odd; 1 = the cell alone, 3 = it and its 8 neighbours).
+
+        Raises:
+            ValueError: If ``radius`` is None and an annotation has no radius.
+        """
+        from substrata import pointclouds, stratified
+
+        anns = [self.data[k] for k in sorted(self.data)]
+        if not anns:
+            return
+        T = np.asarray(self.world_transform if self.world_transform is not None else np.eye(4), float)
+        scale = float(abs(np.linalg.det(T[:3, :3])) ** (1.0 / 3.0)) or 1.0
+        up = T[2, :3] / np.linalg.norm(T[2, :3])          # world vertical in the PLY frame (for the cylinder)
+        if footprint not in ("radius", "patch", "cell"):
+            raise ValueError("footprint must be 'radius', 'patch' or 'cell'")
+        if footprint == "cell":
+            if not cell_size:
+                raise ValueError("footprint='cell' needs cell_size")
+            if cell_window < 1 or cell_window % 2 == 0:
+                raise ValueError("cell_window must be odd and >= 1")
+            h = cell_window // 2
+            off = np.array([(dx, dy) for dx in range(-h, h + 1) for dy in range(-h, h + 1)], float)
+            for a in anns:
+                c = np.asarray(a.coords, float)
+                ctr = (np.floor(c[:2] / cell_size) + off + 0.5) * cell_size
+                a.patch_cells = np.c_[ctr, np.full(len(ctr), c[2])].astype(np.float32)
+                a.patch_cell_size = float(cell_size)
+        radii, use_patch, boxes = [], [], []
+        Ti = np.linalg.inv(T)
+        for a in anns:
+            cells = getattr(a, "patch_cells", None) if footprint in ("patch", "cell") else None
+            if cells is not None and len(cells):
+                cs = float(getattr(a, "patch_cell_size", 0.05))
+                r = float(np.max(np.linalg.norm(np.asarray(cells, float)[:, :2] - np.asarray(a.coords, float)[:2], axis=1))) + cs
+                use_patch.append(True)
+                # the patch's columns, bounded: the cells' extent +- a cell in XY, +- z_band (else 1 m) in z (world),
+                # as a box in the PLY frame (its 8 corners)
+                cw = np.asarray(cells, float); pad = np.array([cs, cs, z_band if z_band is not None else 1.0])
+                lo_w, hi_w = cw.min(0) - pad, cw.max(0) + pad
+                corners = np.array([[x, y, z, 1.0] for x in (lo_w[0], hi_w[0]) for y in (lo_w[1], hi_w[1])
+                                    for z in (lo_w[2], hi_w[2])]) @ Ti.T
+                boxes.append((corners[:, :3].min(0), corners[:, :3].max(0)))
+            else:
+                r = radius if radius is not None else a.radius
+                if r is None:
+                    raise ValueError(f"Annotation {a.id}: no radius provided and self.radius is not set")
+                use_patch.append(False)
+                boxes.append(None)
+            radii.append(float(r) / scale)
+        sp = stratified.StratifiedPly(ply_filepath)
+        centres = np.array([np.asarray(a.orig_coords, float) for a in anns])
+        by_cluster: Dict[int, List[int]] = {}
+        for i, (c, r) in enumerate(zip(centres, radii)):
+            if boxes[i] is not None:
+                lo_b, hi_b = boxes[i]
+            else:
+                ext = np.full(3, r) if not cylinder else np.full(3, r) + np.abs(up) * 1e6
+                lo_b, hi_b = c - ext, c + ext
+            for cl in sp.clusters_in_box(lo_b, hi_b):
+                by_cluster.setdefault(int(cl), []).append(i)
+        names = sp.dtype.names or ()
+        has_rgb = all(k in names for k in ("red", "green", "blue"))
+        has_nrm = all(k in names for k in ("nx", "ny", "nz"))
+        parts: List[List[np.ndarray]] = [[] for _ in anns]
+        for cl in tqdm(sorted(by_cluster), desc="Reading stratified clusters", disable=not progress):
+            rec = sp.read_cluster(cl, rounds)
+            xyz = stratified.ply_xyz(rec).astype(float)
+            for i in by_cluster[cl]:
+                if boxes[i] is not None:   # patch: the bounded box of its columns (the cells are cut out below)
+                    sel = np.all((xyz >= boxes[i][0]) & (xyz <= boxes[i][1]), axis=1)
+                    if sel.any():
+                        parts[i].append(rec[sel])
+                    continue
+                d = xyz - centres[i]
+                if cylinder:
+                    d = d - np.outer(d @ up, up)
+                sel = np.einsum("ij,ij->i", d, d) <= radii[i] ** 2
+                if sel.any():
+                    parts[i].append(rec[sel])
+        for a, ps, patch in zip(anns, parts, use_patch):
+            rec = np.concatenate(ps) if ps else np.empty(0, sp.dtype)
+            pc = pointclouds.SimplePointCloud(
+                stratified.ply_xyz(rec).astype(float),
+                stratified.ply_rgb(rec) / 255.0 if has_rgb else None,
+                np.column_stack([rec["nx"], rec["ny"], rec["nz"]]).astype(float) if has_nrm else None,
+            )
+            if not self.world_transform_is_identity:
+                pc.transform(T)
+            if patch:   # cookie-cutter: the points over the patch's own cells (and near their top surface)
+                cells = np.asarray(a.patch_cells, float); cs = float(getattr(a, "patch_cell_size", 0.05))
+                ck = np.floor(cells[:, 0] / cs).astype(np.int64) * 10_000_019 + np.floor(cells[:, 1] / cs).astype(np.int64)
+                order = np.argsort(ck); ck, ctop = ck[order], cells[order, 2]
+                pk = (np.floor(pc.points[:, 0] / cs).astype(np.int64) * 10_000_019
+                      + np.floor(pc.points[:, 1] / cs).astype(np.int64))
+                pos = np.clip(np.searchsorted(ck, pk), 0, len(ck) - 1)
+                keep = ck[pos] == pk
+                if z_band is not None:
+                    keep &= np.abs(pc.points[:, 2] - ctop[pos]) <= z_band
+                for attr in ("points", "colors", "normals"):
+                    if getattr(pc, attr, None) is not None:
+                        setattr(pc, attr, np.asarray(getattr(pc, attr))[keep])
+                a.meta_data["footprint"] = "patch"
+            a.simple_pcd = pc
 
     def load_measurements_from_csv(
         self,
@@ -1821,6 +2009,8 @@ class Annotations:
                 self.data[id].measurements["plane_coeffs"] = output[3]
                 self.data[id].measurements["azimuth"] = output[4]
                 self.data[id].measurements["elevation_image"] = output[5]
+                if len(output) > 6:   # relative to the annotation's reference_normal
+                    self.data[id].measurements.update(output[6])
             elif measurement_func.__name__ == "calc_tpi_and_tri":
                 self.data[id].measurements["tpi_abs"] = output[0]
                 self.data[id].measurements["std_annulus_z"] = output[1]
@@ -2108,6 +2298,9 @@ class Annotation:
         self.image_matches = []
         self.classification = None
         self.radius: Optional[float] = None
+        # normal of a reference surface (e.g. the seabed) at the annotation, for
+        # get_plane_angles' relative angles (set by Annotations.get_reference_normals)
+        self.reference_normal: Optional[np.ndarray] = None
         self.simple_pcd = None
         self.label: Optional[str] = None
         self.label_conf: Optional[str] = None
@@ -2855,23 +3048,19 @@ class Annotation:
             self.measurements["SA_in_cm2"] = SA_in_cm2
             return self.id, [SA_in_cm2]
         elif measurement_func.__name__ == "get_plane_angles":
-            theta, psi, elevation, plane_coeffs, azimuth, elevation_image = (
-                measurement_func(self.simple_pcd, generate_image=generate_image)
-            )
+            ref = kwargs.get("reference_normal", self.reference_normal)
+            out = measurement_func(self.simple_pcd, generate_image=generate_image,
+                                   **({"reference_normal": ref} if ref is not None else {}))
+            theta, psi, elevation, plane_coeffs, azimuth, elevation_image = out[:6]
             self.measurements["theta"] = theta
             self.measurements["psi"] = psi
             self.measurements["elevation"] = elevation
             self.measurements["plane_coeffs"] = plane_coeffs
             self.measurements["azimuth"] = azimuth
             self.measurements["elevation_image"] = elevation_image
-            return self.id, [
-                theta,
-                psi,
-                elevation,
-                plane_coeffs,
-                azimuth,
-                elevation_image,
-            ]
+            if len(out) > 6:   # relative to the reference normal: elevation_rel, azimuth_rel, slope
+                self.measurements.update(out[6])
+            return self.id, list(out)
         elif measurement_func.__name__ == "calc_tpi_and_tri":
             if "radius_inner" not in kwargs and getattr(self, "radius", None) is not None:
                 kwargs = {**kwargs, "radius_inner": self.radius}

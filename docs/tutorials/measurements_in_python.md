@@ -225,6 +225,67 @@ the colony. Each point counts once, so point density matters. Ra is not the
 
 ## Plane angles
 
+### Colonies from a segmentation, relative to the seabed
+
+A top-down grid segmentation (`segment --sampling xy_grid`) gives colonies as connected patches of one class; each
+patch's area sets its sampling radius, as for hand-made annotations with a mask area:
+
+```python
+seg = Segmentation.from_annotations(f"{proj.path}/{proj.id}.annos/{proj.id}_seg_final_points.csv",
+                                    world_transform=proj.pcd.world_transform)
+cols = seg.to_patch_annotations(groups={"CORAL_ACRO": "Acropora", "CORAL_PLATE": "Plating"}, min_area_m2=0.05,
+                                world_transform=proj.pcd.world_transform)
+cols.get_radius_from_2d_surface_area()          # r = sqrt(patch area / pi)
+cols.load_stratified_neighborhoods(f"{proj.path}/{proj.id}.ply")   # all points in that sphere, full resolution
+# (or cols.get_point_cloud_by_radius(proj.pcd): the same from the loaded, decimated cloud)
+cols.get_reference_normals(proj.pcd, window_m=8.0)
+cols.measure_all("get_plane_angles", generate_image=False)
+# keys as below, plus elevation_rel, azimuth_rel, slope
+visualizations.plane_angle_examples(cols, n=6, path="plane_angle_examples.png")   # sanity check
+```
+
+The patch area is projected on the horizontal plane (top-down): on a slope, a surface parallel to it covers
+`cos(slope)` of its own area, so its radius is `sqrt(cos(slope))` of the face-on one (0.91 at 35 deg). A patch is the
+cells of one class that touch: touching colonies of a class merge, and gaps in the classification split a colony.
+
+```{admonition} What is computed: the reference (seabed) normal
+:class: note
+
+`get_reference_normals` builds the top-down elevation model of the cloud (highest z per `cell_m` cell, empty cells from
+the nearest filled one), smooths it with a `window_m` moving average and takes the upward normal of its gradient at each
+annotation. The window sets what "the slope" is: well above the size of the colonies and boulders on it (default 8 m).
+`elevation_rel` is the angle between the plane's normal and this normal (0 = parallel to the seabed), `azimuth_rel` the
+angle, counter-clockwise seen from above, from downslope to the direction the plane faces (0 = facing downslope, +-180 =
+upslope; None for a plane level with the seabed or a level seabed), `slope` the seabed's angle from horizontal. Both
+normals are taken pointing up. Cloud and annotations must be in the same metric, z-up frame (after `orient`).
+```
+
+### Per cell, without colonies
+
+Patches merge touching colonies of one class. Measures per 5 cm cell, summarised by class, need no colonies:
+
+```python
+seg = Segmentation.from_annotations(csv, world_transform=proj.pcd.world_transform)
+tpi = seg.query_tpi(window_m=0.55)                 # m, one value per query point (aligned with seg.query_labels)
+idx = np.flatnonzero(seg.query_labels == "CORAL_ACRO")[:2000]
+cells = seg.to_annotations(indices=idx, world_transform=proj.pcd.world_transform)
+cells.load_stratified_neighborhoods(ply, radius=0.10)          # full-resolution points within 10 cm of the cell top
+cells.measure_all("get_plane_angles", generate_image=False)    # elevation = surface tilt at the cell
+```
+
+```{admonition} What is computed: query_tpi
+:class: note
+
+The query points are put back on their grid (`surface_grid`: `floor(xy / cell_size)`, the highest per cell). TPI is a
+cell's height minus the mean height of the other cells in a square window of about `window_m` (odd number of cells),
+whatever their class (Weiss 2001; xdem's `topographic_position_index`). Empty cells are filled from the nearest one for
+the mean; cells with less than `min_valid` of their window filled get NaN. A planar slope gives 0. The window sets the
+scale: well above the objects' size it reads their height above their surroundings (reduced by the share of the window
+they or their raised neighbours cover); much larger, it also reads the terrain they sit on.
+```
+
+### One radius around each annotation
+
 ```python
 anns.get_point_cloud_by_radius(proj.pcd, radius=0.15)
 anns.measure_all("get_plane_angles")

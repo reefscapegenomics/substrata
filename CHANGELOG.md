@@ -5,6 +5,36 @@ checks it at start-up.
 
 ## 0.2.0.dev2 (unreleased)
 
+### 1 December 2026: colony patches from a segmentation; plane angles relative to the seabed
+
+- **`Segmentation.to_patch_annotations`**: connected patches of one class (or a group of classes, `groups=`) in a
+  top-down grid segmentation (`segment --sampling xy_grid`) as annotations, one per patch at its centroid (mean x, y,
+  median z of its cells), with the patch area (cells x cell², projected on the horizontal plane) in
+  `measurements["SA_in_cm2"]` for `get_radius_from_2d_surface_area`, and `meta_data["n_cells"]`. Options:
+  `min_area_m2`, `connectivity` (8 or 4), `cell_size` (default the sidecar's `segmentation.cell_size`, now kept on
+  `Segmentation.cell_size` by `from_annotations`).
+- **Seabed reference for plane angles:** `Annotations.get_reference_normals(pcd, window_m=8.0)` sets each annotation's
+  `reference_normal`, the normal of the cloud's top surface smoothed over `window_m`
+  (`measurements.smoothed_surface_normals`): the slope of the ground, independent of the radius the annotation's own
+  points are sampled with. `get_plane_angles(..., reference_normal=)` then also returns
+  `measurements.plane_orientation_relative`: `elevation_rel` (angle between plane and reference), `azimuth_rel` (facing
+  relative to downslope, -180..180) and `slope`; `measure_all` stores them. Without a reference the 6-tuple is
+  unchanged.
+- **`visualizations.plane_angle_examples`**: sanity-check page of measured annotations: plan view of the sampled points
+  in their own colours with the colony's outline (patches keep their cells in memory, `patch_cells`), side view along
+  the dip with the points on the colony vs around it, the fitted plane and the reference; the title gives the colony's
+  share of the sampled points.
+- **Per-cell TPI of a grid segmentation:** `Segmentation.surface_grid()` (the query points of `segment --sampling
+  xy_grid` as a height grid) and `Segmentation.query_tpi(window_m=0.55)`: each cell's topographic position index (Weiss
+  2001; `measurements.tpi_grid`: height minus the mean of the other cells in a square window, whatever their class),
+  aligned with `query_labels`: per class, how far its surface stands above its surroundings, without colonies.
+- **`Segmentation.to_annotations(indices=)`**: annotations for a subset of the query points (e.g. a random sample of
+  cells per class, for per-cell full-resolution plane angles).
+- **`Annotations.load_stratified_neighborhoods(ply, radius=None, rounds=None)`**: full-resolution neighbourhoods from a
+  stratified PLY, reading only the clusters they overlap (each once for all annotations), instead of scanning the whole
+  file (`load_undecimated_neighborhoods`); colours and normals kept, world frame as `coords`. `footprint="patch"`
+  (with `z_band=`) reads the columns over a patch's own cells instead (a top-down cookie-cutter of the colony outline).
+
 ### 27 November 2026: colonies as a layer of annotation sets
 
 - **Colony layer** (`colonylayer.py`): colonies are kept with an annotation set, one per row (keyed by its id), in

@@ -54,8 +54,8 @@ from substrata.visualizations.depth import (
     save_depth_residuals_pdf,
 )
 from substrata.visualizations.terrain import (
-    tpi_figure, visualize_elevation_angle, visualize_roughness, visualize_tpi,
-    visualize_vector_dispersion,
+    plane_angle_examples, tpi_figure, visualize_elevation_angle, visualize_roughness,
+    visualize_tpi, visualize_vector_dispersion,
 )
 from substrata.visualizations.gapfraction import (
     render_gap_fraction, render_gap_fraction_axes,
@@ -101,7 +101,7 @@ __all__ = [
     "save_views_pdf", "scalebar_figures", "show", "show_grid_cells", "show_img",
     "show_measurement_image", "show_measurement_images", "show_scalebars", "tpi_figure",
     "visualize_benthic_fraction", "visualize_benthic_image_matches",
-    "visualize_elevation_angle", "visualize_rgb_stats", "visualize_roughness",
+    "plane_angle_examples", "visualize_elevation_angle", "visualize_rgb_stats", "visualize_roughness",
     "visualize_tpi", "visualize_vector_dispersion", "write_camsync_sanity_pdf",
     "write_imagesync_report_pdf",
 ]

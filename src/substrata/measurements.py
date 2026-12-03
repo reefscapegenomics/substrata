@@ -38,6 +38,9 @@ __all__ = [
     "get_best_fit_plane_ransac",
     "get_plane_angles",
     "plane_orientation",
+    "plane_orientation_relative",
+    "smoothed_surface_normals",
+    "tpi_grid",
     "distances_to_plane",
     "slope_normal_from_transform",
     "get_elevation_angle",
@@ -354,7 +357,136 @@ def plane_orientation(normal) -> Tuple[float, float, float, Optional[float]]:
     return theta_deg, psi_deg, elev_deg, az_deg
 
 
-def get_plane_angles(pcd, vis=False, generate_image=True):
+def plane_orientation_relative(normal, reference_normal) -> Dict[str, Optional[float]]:
+    """Orientation (degrees) of a plane relative to a reference surface (e.g. the seabed).
+
+    Both normals are made to point up (+Z) first, so the result does not depend
+    on their signs.
+
+    Args:
+        normal: Length-3 normal of the plane.
+        reference_normal: Length-3 normal of the reference surface (e.g. from
+            :meth:`~substrata.annotations.Annotations.get_reference_normals`).
+
+    Returns:
+        dict: ``elevation_rel`` the angle between the two normals (0 = parallel
+        to the reference, 90 = perpendicular to it); ``azimuth_rel`` the
+        direction the plane faces relative to "down the reference": the angle,
+        counter-clockwise seen from above, from the reference normal's
+        horizontal projection (which points downslope) to the plane normal's
+        (-180 to 180; 0 = facing downslope, +-180 = upslope; ``None`` when either
+        projection is nearly zero: a level plane or a level reference);
+        ``slope`` the reference's own angle from horizontal.
+
+    Raises:
+        ValueError: For a zero-length normal.
+    """
+    n = np.asarray(normal, dtype=float)[:3]
+    r = np.asarray(reference_normal, dtype=float)[:3]
+    if np.linalg.norm(n) == 0 or np.linalg.norm(r) == 0:
+        raise ValueError("Degenerate normal.")
+    n = n / np.linalg.norm(n)
+    r = r / np.linalg.norm(r)
+    if n[2] < 0:
+        n = -n
+    if r[2] < 0:
+        r = -r
+    elev_rel = float(np.degrees(np.arccos(np.clip(n @ r, -1.0, 1.0))))
+    slope = float(np.degrees(np.arccos(np.clip(r[2], -1.0, 1.0))))
+    az_rel = None
+    if np.hypot(n[0], n[1]) > 1e-8 and np.hypot(r[0], r[1]) > 1e-8:
+        a = np.arctan2(n[1], n[0]) - np.arctan2(r[1], r[0])
+        az_rel = float(np.degrees(np.arctan2(np.sin(a), np.cos(a))))
+    return {"elevation_rel": elev_rel, "azimuth_rel": az_rel, "slope": slope}
+
+
+def tpi_grid(z, window_cells, min_valid=0.7):
+    """Topographic position index (Weiss 2001) of every cell of a regular height grid.
+
+    ``TPI = z - mean z of the other cells in a window_cells x window_cells
+    square`` (the definition of e.g. xdem's ``topographic_position_index``). A
+    planar slope gives 0 (the window is symmetric), so no detrending is needed:
+    a positive TPI is a cell raised above its local surface, a negative one a
+    hollow. Empty cells (NaN) are filled from the nearest filled cell for the
+    window mean; cells that are empty, or whose window has less than
+    ``min_valid`` filled cells, get NaN.
+
+    Args:
+        z: (ny, nx) heights (NaN = empty), in the grid's height unit.
+        window_cells: Window side in cells (odd, >= 3).
+        min_valid: Smallest share of filled cells in the window.
+
+    Returns:
+        (ny, nx) TPI in the height unit.
+    """
+    from scipy import ndimage
+
+    k = int(window_cells)
+    if k < 3 or k % 2 == 0:
+        raise ValueError("window_cells must be odd and >= 3")
+    z = np.asarray(z, dtype=float)
+    valid = np.isfinite(z)
+    if not valid.any():
+        return np.full(z.shape, np.nan)
+    _, (ri, ci) = ndimage.distance_transform_edt(~valid, return_indices=True)
+    zf = z[ri, ci]
+    mean_nb = (ndimage.uniform_filter(zf, size=k, mode="nearest") * k * k - zf) / (k * k - 1)
+    share = ndimage.uniform_filter(valid.astype(float), size=k, mode="constant")
+    out = zf - mean_nb
+    out[~valid | (share < min_valid)] = np.nan
+    return out
+
+
+def smoothed_surface_normals(points, query_xy, window_m=8.0, cell_m=0.25):
+    """Upward unit normals of a smoothed top surface at given XY positions.
+
+    The surface is the top-down elevation model of ``points``: the highest z
+    per ``cell_m`` XY cell, empty cells filled from the nearest filled cell,
+    then a moving average over ``window_m`` (a square of ``window_m / cell_m``
+    cells). Its gradient at each query position gives the normal
+    ``(-dz/dx, -dz/dy, 1)`` normalised. With ``window_m`` well above the size
+    of the features on it (corals, boulders) this is the slope of the ground:
+    a reference for :func:`plane_orientation_relative`.
+
+    Args:
+        points: (N, 3) world-frame points (or an object with ``points``); z up,
+            in metres.
+        query_xy: (M, 2) or (M, 3) positions (only x and y are used).
+        window_m: Smoothing window (m).
+        cell_m: Elevation-model cell (m).
+
+    Returns:
+        (M, 3) unit normals; NaN rows for positions outside the points' extent.
+    """
+    from scipy import ndimage
+
+    pts = np.asarray(getattr(points, "points", points), dtype=float)
+    q = np.atleast_2d(np.asarray(query_xy, dtype=float))[:, :2]
+    out = np.full((len(q), 3), np.nan)
+    if len(pts) == 0 or len(q) == 0:
+        return out
+    lo = np.floor(pts[:, :2].min(0) / cell_m) * cell_m
+    ij = np.floor((pts[:, :2] - lo) / cell_m).astype(np.int64)
+    ny, nx = int(ij[:, 1].max()) + 1, int(ij[:, 0].max()) + 1
+    flat = ij[:, 1] * nx + ij[:, 0]
+    dem = np.full(ny * nx, -np.inf)
+    np.maximum.at(dem, flat, pts[:, 2])
+    dem = dem.reshape(ny, nx)
+    empty = ~np.isfinite(dem)
+    if empty.any():
+        _, (ri, ci) = ndimage.distance_transform_edt(empty, return_indices=True)
+        dem = dem[ri, ci]
+    size = max(int(round(window_m / cell_m)), 1)
+    trend = ndimage.uniform_filter(dem, size=size, mode="nearest")
+    gy, gx = np.gradient(trend, cell_m)
+    qi = np.floor((q - lo) / cell_m).astype(np.int64)
+    ok = (qi[:, 0] >= 0) & (qi[:, 0] < nx) & (qi[:, 1] >= 0) & (qi[:, 1] < ny)
+    n = np.c_[-gx[qi[ok, 1], qi[ok, 0]], -gy[qi[ok, 1], qi[ok, 0]], np.ones(ok.sum())]
+    out[ok] = n / np.linalg.norm(n, axis=1, keepdims=True)
+    return out
+
+
+def get_plane_angles(pcd, vis=False, generate_image=True, reference_normal=None):
     """Calculate orientation angles for the best-fit plane of a point cloud.
 
     The plane is :func:`get_best_fit_plane_pca`'s; its normal follows the
@@ -368,6 +500,11 @@ def get_plane_angles(pcd, vis=False, generate_image=True):
         generate_image: If True (default), also render a static elevation-angle
             QC image (via plotly/Kaleido). Set False to skip that expensive
             render and return ``None`` for the image (e.g. batch runs).
+        reference_normal: Optional length-3 normal of a reference surface (e.g.
+            the seabed around the point, from :meth:`~substrata.annotations.
+            Annotations.get_reference_normals`). Given, a seventh element is
+            returned: :func:`plane_orientation_relative`'s dict
+            (``elevation_rel``, ``azimuth_rel``, ``slope``).
 
     Returns:
         tuple: A 6-element tuple containing:
@@ -386,9 +523,13 @@ def get_plane_angles(pcd, vis=False, generate_image=True):
               nearly vertical).
             - **image** (*np.ndarray*): Static elevation-angle visualisation as
               an (H, W, 3) uint8 RGB array.
+            - **relative** (*dict*, only with ``reference_normal``): see
+              :func:`plane_orientation_relative`.
     """
+    empty_rel = {"elevation_rel": None, "azimuth_rel": None, "slope": None}
     if len(pcd.points) <= 1:
-        return 0.0, 0.0, 0.0, [], None, None
+        out = (0.0, 0.0, 0.0, [], None, None)
+        return out + (empty_rel,) if reference_normal is not None else out
 
     a, b, c, d, _ = get_best_fit_plane_pca(pcd)
     theta_deg, psi_deg, elev_deg, az_deg = plane_orientation([a, b, c])
@@ -407,6 +548,9 @@ def get_plane_angles(pcd, vis=False, generate_image=True):
                 pcd, plane, interactive=False, elev_deg=elev_deg
             )
 
+    if reference_normal is not None:
+        rel = plane_orientation_relative([a, b, c], reference_normal)
+        return theta_deg, psi_deg, elev_deg, plane, az_deg, image, rel
     return theta_deg, psi_deg, elev_deg, plane, az_deg, image
 
 
