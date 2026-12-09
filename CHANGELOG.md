@@ -5,6 +5,159 @@ checks it at start-up.
 
 ## 0.2.0.dev2 (unreleased)
 
+### 3 December 2026: top-surface intercepts; visibility from above
+
+- **`get_z_intercept(s)(..., surface="top")`** (`PointCloud`): the intercept's height is the top surface within the
+  search radius, the surface seen from straight above (the `settings.TOP_SURFACE_RANK` = 3rd-highest candidate, so a
+  single stray point does not decide it), instead of the candidates' median (`surface="median"`, the default,
+  unchanged; under an overhang it can fall on the surface below). `z_range=(low, high)` restricts the candidates
+  (not with `always_return`). Shared rule: `geom.surface_z`. `substrata intercepts --surface top` places intercepts
+  on the top surface (with `--slope`, heights are along the slope normal).
+- **`StratifiedPly.get_z_intercepts(xy, radius, z_ranges, world_transform=, surface="top")`**: the same on a
+  stratified PLY at full resolution, each overlapping cluster read once for all positions (world XY and z ranges;
+  the PLY in its original frame).
+- **`Annotations.get_visibility_from_above(source, radius=0.03, threshold=0.05, max_height=2.0)`** (metres; source
+  a `PointCloud` in the annotations' world frame or a `StratifiedPly`): per annotation, `obstruction_height` (how
+  far the top surface in its footprint lies above it) and `visible_from_above` (`obstruction_height <= threshold`):
+  whether a downward-looking camera, or a top-down map, sees the annotated surface or something above it (e.g. a
+  point on the sand under a table coral). Returns a table; the set is not changed.
+
+### 7 December 2026: perspective views and filled slope strips
+
+- **`OrthoMap(..., view_distance=)`** / **`OrthoMap.from_view(..., distance=)`**: perspective instead of a parallel
+  view (camera at that distance from the centre of the cloud); `project` follows it.
+- **`OrthoMap.close_gaps(width_px)`**: fills narrow notches and slits open to the background (e.g. grazing-angle
+  slopes in an oblique view) from the nearest pixel, where `fill_gaps` cannot reach.
+- **`visualizations.slopes.strip_coordinates`** and **`fill_strip`**: coordinates in a straight strip down a slope,
+  and points that fill its unmapped parts with a light checkerboard on a regional surface (areas of at least
+  `min_area_m2` or open to the strip's edge), so the strip renders as one surface; `slope_block` returns the
+  block's vertical extent (`extent_y`) to align other panels; `strip_with_profiles(..., styles=)` sets the line
+  style per group.
+
+### 4 December 2026: whole-slope figures
+
+- **`visualizations.slope_block(ax, om, ...)`** (new module `visualizations.slopes`): a reef slope as a block
+  diagram around an oblique `OrthoMap.from_view(..., color_mode="surface")`: a side face under the edge nearest
+  the camera down to a flat base, with depth lines labelled where they meet the surface; the end facing the
+  camera closed; distance ticks down the slope along the base; white isobaths on the surface; optional hole
+  filling. The axes use the map's pixels, so `om.project` places overlays (plots, windows).
+- **`OrthoMap.show_with_profiles(seg, profile, colours, ...)`** (`visualizations.slopes.strip_with_profiles`): a
+  top-down strip (grey, the dominant highlighted group per 0.25 m cell in colour), the stacked composition and
+  the cover of chosen groups by depth, on one axis of distance down the slope, with a depth axis on the right
+  and optional markers (e.g. diver plots). Composition and cover come from a cover-profile table.
+- **`measurements.downslope_azimuth(points)`**: compass azimuth of the steepest descent of a fitted plane.
+- **`Segmentation.labels_at(xy, max_dist=0.15)`**: the map's class at any XY (nearest query point), e.g. to colour a
+  cloud by the map.
+
+### 4 December 2026: OrthoMap surface and oblique views
+
+- **`OrthoMap(..., color_mode="surface")`**: each pixel shows the point nearest the viewer (highest along
+  `up_vector`), so an oblique view hides what lies behind the surface (the `mean` and `brightest` modes mix them);
+  **`OrthoMap.surface_xyz`** holds the world position of the point in each pixel (NaN where empty), and
+  `fill_gaps` fills it with the image.
+- **`OrthoMap.from_view(pcd, azimuth, elevation, ...)`**: a parallel view from a compass direction and an angle
+  below the horizontal, turned so world up stays up on the image (straight down: the azimuth at the top); built on
+  the new **`view_matrix=`** argument (a full world-to-view rotation in place of `up_vector`).
+- **`OrthoMap(..., shading=, light=)`**: relief shading from the point normals (light in the view frame).
+
+### 4 December 2026: DEMs, patch cover and structural complexity
+
+- **`measurements.dem(points, cell_m)`**: the top-surface digital elevation model of a point cloud (highest point
+  per cell, NaN where empty, grid aligned to the cell size); `smoothed_surface_normals` now builds its surface
+  with it (unchanged results). **`Segmentation.dem()`** is the map's counterpart; `surface_grid` is kept as its
+  old name.
+- **`measurements.vrm_grid(z, cell_m, window=3)`**: vector ruggedness measure per cell (Sappington et al. 2007).
+- **`measurements.rugosity_height_fractal(z, cell_m)`**: rugosity R, height range H and fractal dimension D of a
+  surface patch about its least-squares plane (Torres-Pulliza et al. 2020).
+- **`measurements.patch_complexity(z, cell_m, size_m=2.0)`**: VRM, R, H and D of the square patches tiling a
+  height grid, from any DEM.
+- **`Segmentation.patch_cover(size_m, groups=)`** and **`Segmentation.query_patch(size_m)`**: cover of each class
+  or group per patch (with mean depth and share of cells mapped), and the patch of each query point, with the ids of
+  `patch_complexity` on `Segmentation.dem()`. Each cell counts once, by its highest query point.
+
+### 3 December 2026: per-cell tilt and ground slope of a grid map
+
+- **`Segmentation.query_tilt(indices, ply_filepath, radius=0.10, world_transform=)`**: surface tilt at query
+  points, the angle from horizontal of the plane fitted to the full-resolution points within `radius`, as a
+  DataFrame (`index`, `tilt`, `n_points`; NaN for an unclassified cell). It wraps `to_annotations` ->
+  `load_stratified_neighborhoods` -> `measure_all("get_plane_angles")`. The tilt is folded to 0-90 degrees
+  (`min(e, 180 - e)`: a plane facing down, e.g. under an overhang, gets its angle from horizontal, not 90-180), and
+  is NaN below `min_points` (default 10) points in the sphere.
+- **`Segmentation.query_slope(points, indices=None, window_m=8.0)`**: slope of the ground (degrees) at query
+  points, from the top surface smoothed over `window_m` (`measurements.smoothed_surface_normals`).
+  With `query_tpi`, each per-cell structure measure is now one call.
+
+### 3 December 2026: plane-angle example pages per map cell
+
+- **`visualizations.plane_angle_examples(..., plan=, view_m=, plan_res=, cell_size=, titles=)`**: with a
+  `context_ply`, the plan view is an image of the full-resolution top surface (`plan="ortho"`, the new default;
+  `OrthoMap`, brightest point per `plan_res` pixel, small gaps filled) instead of dots (`plan="points"`);
+  `view_m` sets the view size, `cell_size` outlines the map cell holding each annotation, `titles=False` leaves
+  the columns unlabelled. Without colony cells the side view shows the points in their own colours, and the
+  legend lists only what is drawn.
+
+### 3 December 2026: views by camera group and by distance
+
+- **`Annotation.get_image_matches(..., camera_group=, sort=)`** and the same for **`select_views`**: `camera_group`
+  keeps only that group's cameras (a camera type, a photo group such as `"auv"`, `"enabled"` or `"all"`), its
+  disabled cameras included (e.g. the AUV photos aligned into a diver plot), so a point's AUV training view is
+  `select_views(cams, occluder=occ, camera_group="auv")[1]`. `sort="distance"` orders views by the distance from
+  the camera centre (nearest first, e.g. for the sharpest crops) instead of relevance (the default, unchanged);
+  obstructed views still come last, and the occlusion test runs in that order. Every match now has `distance`,
+  in world units (metres for a scaled model) whichever frame is projected in (`cameras.world_distance`).
+- **Camera groups moved to `substrata.cameras`**: `camera_groups`, `resolve_camera_group` (still importable from
+  `grouppredict`), and `cameras_in_group`, the same lookup remembered on the `Cameras`, so asking per annotation
+  does not re-assign camera types each time.
+
+### 3 December 2026: train with an external test set; reuse another classifier's features
+
+- **`substrata train --sets A.txt --test-sets B.txt`** (point-feature classifiers): every point of the `--sets` files
+  is trained on and every point of the `--test-sets` files is the test set, e.g. train on one site and test on
+  another. The collated `training_annotations.csv` then has a `split` column (`settings.TRAIN_SPLIT_COLUMN`:
+  `train` / `validation` / `test`) that fixes each point's split instead of the hash of its `split_key`
+  (`read_training_points`); without `--test-sets` nothing changes. With a fixed split the calibration statistics
+  come from the training points' photos only (the test photos stay unseen), and the test points are written to
+  `test_predictions.csv` (id, label, training class, prediction, confidence, photo and pixel, `p_<class>` per
+  class) with `test_points_stats.pdf`.
+- **`substrata train --feature-cache DIR`**: reuse (read only) the cached point and calibration features of another
+  classifier folder for the same points at the same resolution (`cached_features(..., extra_cache_path=)`), instead
+  of extracting them again; their ground resolutions (`gsd_cache.json`) are reused the same way, so points whose
+  plot has since been rebuilt keep the resolution they were trained at.
+
+### 3 December 2026: cover against depth from a classified map
+
+- **`Segmentation.cover_profile(groups=, order=, window=2.0, step=0.25, block=5.0, n_boot=500, ci=90, min_cells=100,
+  seed=0)`**: each class's (or group's) share of the classified cells in sliding depth windows, with confidence
+  intervals from a spatial block bootstrap (the map's `block` x `block` m squares resampled, over per-block count
+  tables, so millions of cells take seconds). `order` chooses the groups reported; all groups count towards the
+  totals. Depth = minus the world z.
+- **`Segmentation.depth_quantiles(..., quantiles=(0.1, 0.5, 0.9), band=0.5)`**: the depths above which those
+  shares of each group's cover lie; each depth band counts by the group's cover in it, not by its number of cells,
+  and cover is interpolated linearly within a band (between band edges). Block-bootstrap intervals as above.
+
+### 3 December 2026: blind evaluation samples and accuracy of a classified map
+
+- **New module `substrata.accuracy`** with **`stratified_sample(cells, zones, shares, n, seed, groups=,
+  min_per_stratum=3)`**: a stratified random sample of map cells (depth zone x mapped group; classes without a
+  share of their own form `REST`); each group's points are spread over the zones in proportion to the square root
+  of their cell counts, at least `min_per_stratum` per stratum; each point keeps its stratum, the stratum's cell
+  count and its inclusion probability. `blind_set_and_key` splits it into the set to label (empty labels, nothing of
+  the map) and the key.
+- **`substrata blind-sample SEG.csv --zones ... --share GROUP=FRACTION ... --seed N`** writes
+  `<plot>_blind_eval.csv` (sidecar: `purpose: evaluation_only`, `never_train`) and the key in
+  `.annos/blind_keys/` (a subfolder, so it is not listed as a set); a set that already has labels is never
+  overwritten.
+- **`accuracy.map_accuracy(key, labels, groups=, classes=)`**: the design-based estimators of Stehman (2014) for
+  a labelled blind set: overall, user's and producer's accuracy, error-adjusted cover (overall and per depth zone,
+  as domain estimates) with 95 % intervals, and the confusion matrix as estimated area proportions; unknown labels
+  (UNK) are left out and reported. Building blocks `proportion` and `ratio`. **`substrata accuracy SET.csv
+  [--groups CSV] [--classes A,B,...]`** writes `<set>_accuracy.csv`, `_cover.csv` and `_confusion.csv` next to the key.
+- **`accuracy.misclassification_rates(key, labels, classes, groups=, band_edges=(80,))`**: P(reference | map) from a
+  labelled blind set (stratified ratio estimator), pooled within depth bands; mapped classes without sampled points
+  are listed and left uncorrected. **`accuracy.correct_cover(map_cover, depth, key, labels, classes, ...)`**: a map's
+  cover profile (e.g. `Segmentation.cover_profile`) corrected with those rates, with intervals from resampling the
+  blind points within their strata.
+
 ### 1 December 2026: colony patches from a segmentation; plane angles relative to the seabed
 
 - **`Segmentation.to_patch_annotations`**: connected patches of one class (or a group of classes, `groups=`) in a

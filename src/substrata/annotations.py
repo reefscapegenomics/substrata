@@ -1462,6 +1462,76 @@ class Annotations:
 
     get_radius_from_2D_surface_area = get_radius_from_2d_surface_area  # deprecated alias (renamed 2026-11-25)
 
+    def get_visibility_from_above(
+        self,
+        source: Any,
+        radius: float = settings.VISIBILITY_RADIUS_M,
+        threshold: float = settings.VISIBILITY_THRESHOLD_M,
+        max_height: float = settings.VISIBILITY_MAX_HEIGHT_M,
+        progress: bool = True,
+    ) -> pd.DataFrame:
+        """Whether each annotation is the surface seen from straight above, or lies under something.
+
+        For each annotation, the top surface within ``radius`` of it in world XY (its footprint) is found with
+        ``get_z_intercepts(..., surface="top")``: the surface a downward-looking camera, or a top-down map
+        (``substrata segment --sampling xy_grid``), sees there. Only surfaces from ``threshold`` below the
+        annotation to ``max_height`` above it count. The annotation is visible from above when that top
+        surface lies at most ``threshold`` above it. For example, a point labelled on the sand under a table
+        coral is not: the table top is the surface above it. Heights are along the world vertical. The
+        annotations are not changed.
+
+        Args:
+            source: The plot's cloud: a :class:`~substrata.pointclouds.PointCloud` in the same world frame as
+                the annotations (not an along-slope transform; checked as in :meth:`Annotation.get_image_matches`),
+                or a :class:`~substrata.stratified.StratifiedPly` of the plot's PLY (full resolution, read
+                cluster by cluster; uses the annotations' ``world_transform``).
+            radius: Footprint radius (metres).
+            threshold: Height (metres) above the annotation from which a surface obstructs it.
+            max_height: How far above the annotation to look (metres).
+            progress: Show a progress bar.
+
+        Returns:
+            One row per annotation with 3-D coordinates: ``id``; ``obstruction_height``, how far (metres) the
+            top surface in the footprint lies above the annotation (0 when it lies at or below it);
+            ``visible_from_above``, True when ``obstruction_height <= threshold``. Both are missing (NaN / NA)
+            when no cloud point lies in the footprint within that height range.
+        """
+        from substrata.stratified import StratifiedPly
+
+        W = getattr(self, "world_transform", None)
+        identity = W is None or np.allclose(np.asarray(W, float), np.eye(4))
+        # metres per world unit: an oriented project's world frame is in metres; otherwise the coords are in
+        # model units of metres_per_unit (scale_factor)
+        if identity:
+            m_per_unit = _metres_per_unit(None, getattr(self, "scale_factor", None)) or 1.0
+        else:
+            m_per_unit = 1.0
+        anns = [a for a in self.data.values() if a.coords is not None and np.all(np.isfinite(a.coords))]
+        rows = pd.DataFrame({"id": [a.id for a in anns]})
+        if not anns:
+            return rows.assign(obstruction_height=pd.Series(dtype=float),
+                               visible_from_above=pd.Series(dtype="boolean"))
+        xyz = np.array([np.asarray(a.coords, float) for a in anns])
+        z_ranges = np.c_[xyz[:, 2] - threshold / m_per_unit, xyz[:, 2] + max_height / m_per_unit]
+        r = radius / m_per_unit
+        if isinstance(source, StratifiedPly):
+            top = source.get_z_intercepts(xyz[:, :2], r, z_ranges, world_transform=None if identity else W,
+                                          surface="top", progress=progress)
+        else:
+            src_W = getattr(source, "world_transform", None)
+            if src_W is not None and W is not None and not np.allclose(np.asarray(src_W, float), np.asarray(W, float)):
+                raise ValueError("The cloud's world_transform does not match the annotations' (an along-slope "
+                                 "transform, or another plot?)")
+            top = source.get_z_intercepts(xyz[:, :2], r, surface="top", z_ranges=z_ranges, progress=progress)
+        top_z = np.full(len(anns), np.nan)
+        for a in top.data.values():
+            top_z[int(a.id)] = float(a.coords[2])
+        height = np.maximum(top_z - xyz[:, 2], 0.0) * m_per_unit  # NaN stays NaN
+        rows["obstruction_height"] = height
+        rows["visible_from_above"] = pd.array(
+            [pd.NA if np.isnan(h) else bool(h <= threshold) for h in height], dtype="boolean")
+        return rows
+
     def get_reference_normals(
         self, source_pcd: Any, window_m: float = 8.0, cell_m: float = 0.25
     ) -> None:
@@ -2535,8 +2605,21 @@ class Annotation:
         occluder: Optional[Any] = None,
         blocked_min: int = settings.OCCLUSION_BLOCKED_MIN,
         occlusion_check: int = settings.OCCLUSION_CHECK_VIEWS,
+        camera_group: Optional[str] = None,
+        sort: str = "relevance",
     ) -> List[Any]:
         """Get all cameras where the annotation is in view.
+
+        Order (``sort``): ``"relevance"`` (default; :func:`cameras._relevance`, a cost: near, facing the camera
+        and near the image centre first) or ``"distance"`` (nearest camera centre first, e.g. for the sharpest
+        crops). Either way, with an occlusion test the obstructed matches come last. Each match gets
+        ``distance``, from the camera centre to the point in world units (metres for a scaled model), whichever
+        frame ``use_orig_coords`` projects in.
+
+        ``camera_group``: only the cameras of that group (:func:`cameras.resolve_camera_group`: a camera type, a
+        photo group such as ``"auv"``, ``"enabled"`` or ``"all"``). A named group includes its disabled cameras
+        (e.g. the AUV photos aligned into a diver plot, which its cams.xml disables), so
+        ``enabled_cameras_only`` applies only without a group.
 
         Occlusion: with ``pcd``, the reprojection test drops or flags matches
         (unchanged). With ``occluder`` (a :class:`substrata.stratified.Occluder`)
@@ -2558,11 +2641,20 @@ class Annotation:
             occluder: Optional stratified-subsample occlusion test (see above);
                 ignored when ``pcd`` is given.
             blocked_min: Subsample points on the line of sight that flag a match.
-            occlusion_check: How many of the most relevant matches are tested.
+            occlusion_check: How many of the most relevant matches are tested
+                (the nearest, with ``sort="distance"``).
+            camera_group: Only this camera group's cameras (see above).
+            sort: ``"relevance"`` or ``"distance"`` (see above).
 
         Returns:
             List of image match objects.
         """
+        if sort not in ("relevance", "distance"):
+            raise ValueError(f"sort must be 'relevance' or 'distance', not {sort!r}")
+        if camera_group is not None:
+            cams = cameras.cameras_in_group(cams, camera_group)[2]
+            enabled_cameras_only = False
+        order = (lambda m: m.relevance) if sort == "relevance" else (lambda m: m.distance)
         # If pcd is given, check that the annotations transform matches the pcd transform
         if pcd is not None and self.parent is not None:
             if not np.allclose(self.parent.world_transform, pcd.world_transform):
@@ -2583,6 +2675,7 @@ class Annotation:
             image_match = cameras.ImageMatch(
                 cam, x, y, depth, relevance, annotation=self
             )
+            image_match.distance = cameras.world_distance(cam, coords, use_orig_coords)
             # Classify according to reprojection error if pcd is provided
             if pcd is not None:
                 keep = cameras.keep_by_reprojection(
@@ -2596,21 +2689,21 @@ class Annotation:
             image_matches.append(image_match)
 
         if pcd is None and occluder is not None and image_matches:
-            self._flag_occluded(image_matches, occluder, blocked_min, occlusion_check)
+            self._flag_occluded(image_matches, occluder, blocked_min, occlusion_check, order=order)
 
-        # If ImageMatches found, sort by relevance and obstruction
+        # If ImageMatches found, sort (by relevance or distance) and obstruction
         if len(image_matches) > 0:
             if pcd is None and occluder is not None:
                 image_matches = sorted(
                     image_matches,
-                    key=lambda x: (x.potentially_obstructed is True, x.relevance),
+                    key=lambda x: (x.potentially_obstructed is True, order(x)),
                 )
             elif pcd is not None:
                 image_matches = sorted(
-                    image_matches, key=lambda x: (x.potentially_obstructed, x.relevance)
+                    image_matches, key=lambda x: (x.potentially_obstructed, order(x))
                 )
             else:
-                image_matches = sorted(image_matches, key=lambda x: (x.relevance))
+                image_matches = sorted(image_matches, key=order)
 
             # Return no more than max_cams
             if max_cams and len(image_matches) > max_cams:
@@ -2643,16 +2736,18 @@ class Annotation:
     def _flag_occluded(
         self, image_matches: List[Any], occluder: Any, blocked_min: int,
         occlusion_check: int, wants: Optional[Callable[[Any], bool]] = None,
+        order: Optional[Callable[[Any], float]] = None,
     ) -> None:
-        """Set ``blockers`` / ``potentially_obstructed`` on the most relevant
-        matches, tested on the stratified subsample (original frame). With
-        ``wants``, a match is only tested while ``wants(m)`` is true (asked in
-        relevance order, after the more relevant ones were tested); the others
-        keep ``blockers`` None."""
+        """Set ``blockers`` / ``potentially_obstructed`` on the first matches in
+        ``order`` (default the most relevant), tested on the stratified subsample
+        (original frame). With ``wants``, a match is only tested while
+        ``wants(m)`` is true (asked in that order, after the earlier ones were
+        tested); the others keep ``blockers`` None."""
+        order = order or (lambda x: x.relevance)
         p = np.asarray(self.orig_coords, float)
         normal = occluder.normal_at(p) if image_matches else None
         margin = occluder.line_of_sight_margin(scale_factor=self._parent_metres_per_unit())
-        for k, m in enumerate(sorted(image_matches, key=lambda x: x.relevance)):
+        for k, m in enumerate(sorted(image_matches, key=order)):
             if k >= occlusion_check or (wants is not None and not wants(m)):
                 m.blockers, m.potentially_obstructed = None, None
                 continue
@@ -2706,6 +2801,8 @@ class Annotation:
         per_other_type: int = settings.VIEWS_PER_OTHER_TYPE,
         enabled_cameras_only: bool = True,
         clear_of_edge: Optional[Any] = None,
+        camera_group: Optional[str] = None,
+        sort: str = "relevance",
     ) -> Tuple[List[Any], Optional[Any]]:
         """The views to crop for this annotation, and its training view.
 
@@ -2730,6 +2827,12 @@ class Annotation:
             clear_of_edge: A crop size ``(w, h)``: views of the main type whose
                 crop would run past the photo edge are left out (also as the
                 training view), e.g. for stored crops.
+            camera_group: Only this camera group's cameras, its disabled ones
+                included (as :meth:`get_image_matches`); e.g. ``"auv"`` for the
+                AUV views of a diver plot's points.
+            sort: ``"relevance"`` (default) or ``"distance"``: the order views
+                are kept and tested in, as :meth:`get_image_matches` (with
+                ``"distance"`` the training view is the nearest unobstructed one).
 
         With an ``occluder``, views are tested in relevance order only until
         enough unobstructed ones are found (``max_views`` of the main type,
@@ -2744,9 +2847,11 @@ class Annotation:
         is_main = lambda m: main_type is None or ctype(m) == main_type  # noqa: E731
         fits = lambda m: (  # noqa: E731
             clear_of_edge is None or m.is_clear_from_image_edge(clear_of_edge))
+        order = (lambda m: m.relevance) if sort == "relevance" else (lambda m: m.distance)
         if occluder is not None and pcd is None:
             ms = self.get_image_matches(
-                cams, enabled_cameras_only=enabled_cameras_only) or []
+                cams, enabled_cameras_only=enabled_cameras_only,
+                camera_group=camera_group, sort=sort) or []
             clear: Dict[Any, int] = {}
             last: List[Any] = []
 
@@ -2768,13 +2873,14 @@ class Annotation:
                 return True
 
             self._flag_occluded(ms, occluder, settings.OCCLUSION_BLOCKED_MIN,
-                                settings.OCCLUSION_CHECK_VIEWS, wants)
-            ms.sort(key=lambda x: (x.potentially_obstructed is True, x.relevance))
+                                settings.OCCLUSION_CHECK_VIEWS, wants, order=order)
+            ms.sort(key=lambda x: (x.potentially_obstructed is True, order(x)))
         else:
-            # get_image_matches orders them: unobstructed by relevance, then
-            # obstructed (by relevance); filtering by type keeps that order
+            # get_image_matches orders them: unobstructed by relevance (or distance), then
+            # obstructed; filtering by type keeps that order
             ms = self.get_image_matches(cams, pcd=pcd, occluder=occluder,
-                                        enabled_cameras_only=enabled_cameras_only) or []
+                                        enabled_cameras_only=enabled_cameras_only,
+                                        camera_group=camera_group, sort=sort) or []
         main = [m for m in ms if is_main(m) and fits(m)]
         views = main[:max_views]
         # untested (no occluder / pcd): no flag, so the most relevant view. A view

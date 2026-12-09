@@ -32,6 +32,7 @@ from tqdm import tqdm
 
 from substrata.compat import renamed_kwargs as _renamed_kwargs
 from substrata.fileio import atomic_write
+from substrata import settings
 from substrata.logging import logger
 
 __all__ = [
@@ -501,6 +502,91 @@ class StratifiedPly:
         lo, hi = np.asarray(lo, float), np.asarray(hi, float)
         inside = (self.index.bbox_hi >= lo) & (self.index.bbox_lo <= hi)
         return np.flatnonzero(inside.all(1))
+
+    def get_z_intercepts(
+        self,
+        xy_coords: np.ndarray,
+        search_radius: float,
+        z_ranges: np.ndarray,
+        world_transform: Optional[np.ndarray] = None,
+        surface: str = "top",
+        id_prefix: Optional[str] = None,
+        progress: bool = True,
+    ):
+        """Intercepts at world XY positions, at full resolution, read cluster by cluster
+        (as :meth:`substrata.pointclouds.PointCloud.get_z_intercepts`, without loading the cloud).
+
+        For each position the candidates are the cloud points within ``search_radius`` of it in world XY, with
+        world z in its ``z_ranges`` row (required: it bounds what is read). The intercept is the candidate at
+        ``geom.surface_z`` of their heights (``"top"``: the surface seen from straight above, the
+        ``settings.TOP_SURFACE_RANK``-th highest; ``"median"``). Each overlapping cluster is read once for all
+        positions.
+
+        Args:
+            xy_coords: ``(N, 2)`` world XY.
+            search_radius: Radius in world units (metres for an oriented project).
+            z_ranges: ``(N, 2)`` world z, lowest and highest.
+            world_transform: 4x4 transform from this PLY's (original) frame to the world frame (default the
+                identity).
+            surface: ``"top"`` (default) or ``"median"``.
+            id_prefix: IDs are ``<id_prefix>_<n>`` (n the position's row), else n.
+            progress: Show a progress bar over the clusters.
+
+        Returns:
+            :class:`~substrata.annotations.Annotations` of
+            :class:`~substrata.annotations.InterceptAnnotation` in the world frame, with original coordinates
+            (``world_transform``); positions without candidates are left out.
+        """
+        from scipy.spatial import cKDTree
+
+        from substrata import annotations as _annotations
+        from substrata.geom import surface_z
+
+        if surface not in ("median", "top"):
+            raise ValueError(f"surface must be 'median' or 'top', not {surface!r}")
+        if not search_radius > 0:
+            raise ValueError("search_radius must be positive")
+        xy = np.asarray(xy_coords, float).reshape(-1, 2)
+        zr = np.asarray(z_ranges, float).reshape(-1, 2)
+        if len(zr) != len(xy):
+            raise ValueError("xy_coords and z_ranges need one row per position")
+        W = np.eye(4) if world_transform is None else np.asarray(world_transform, float)
+        Winv = np.linalg.inv(W)
+        r = float(search_radius)
+        # each position's world column [x +- r] x [y +- r] x [z_lo, z_hi] as a box in the original frame
+        corners = np.array([[dx, dy, dz] for dx in (-1, 1) for dy in (-1, 1) for dz in (0, 1)], float)
+        by_cluster: dict = {}
+        for i, ((x, y), (zlo, zhi)) in enumerate(zip(xy, zr)):
+            w = np.c_[x + corners[:, 0] * r, y + corners[:, 1] * r, np.where(corners[:, 2] > 0, zhi, zlo)]
+            o = w @ Winv[:3, :3].T + Winv[:3, 3]
+            for c in self.clusters_in_box(o.min(0), o.max(0)):
+                by_cluster.setdefault(int(c), []).append(i)
+        k = int(settings.TOP_SURFACE_RANK)
+        cand: dict = {}  # position -> (M, 3) world candidates (top: only the k highest are kept)
+        for c, rows in tqdm(sorted(by_cluster.items()), disable=not progress, desc="Clusters"):
+            pw = ply_xyz(self.read_cluster(c)) @ W[:3, :3].T + W[:3, 3]
+            near = cKDTree(pw[:, :2]).query_ball_point(xy[rows], r)  # points within r in world XY, per position
+            for i, idx in zip(rows, near):
+                if not idx:
+                    continue
+                q = pw[idx]
+                q = q[(q[:, 2] >= zr[i, 0]) & (q[:, 2] <= zr[i, 1])]
+                if not len(q):
+                    continue
+                got = q if i not in cand else np.vstack([cand[i], q])
+                if surface == "top" and len(got) > k:
+                    got = got[np.argpartition(-got[:, 2], k - 1)[:k]]
+                cand[i] = got
+        out = _annotations.Annotations()
+        for i in sorted(cand):
+            pts = cand[i]
+            z = surface_z(pts[:, 2], surface)
+            p = pts[int(np.argmin(np.abs(pts[:, 2] - z)))]  # the candidate at that height
+            a = _annotations.InterceptAnnotation(p, r, is_extrapolated=False)
+            a.id = f"{id_prefix}_{i}" if id_prefix is not None else i
+            out.append(a)
+        out.reverse_transform(W)
+        return out
 
     def query_box(self, lo, hi, rounds: Optional[int] = None) -> np.ndarray:
         """All records inside the axis-aligned box [lo, hi].

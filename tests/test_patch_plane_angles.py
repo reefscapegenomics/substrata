@@ -144,6 +144,57 @@ class TestRelativeAngles(unittest.TestCase):
         self.assertEqual(len(fig.axes), 4)
 
 
+
+@unittest.skipIf(m is None, "heavy deps missing")
+class TestPlaneAngleExamplesOptions(unittest.TestCase):
+    """plane_angle_examples per map cell: plan view as an ortho image of a stratified context cloud, the map cell
+    outlined, no titles, and a legend of only what is drawn."""
+
+    def test_ortho_cell_and_legend(self):
+        import os
+        import shutil
+        import tempfile
+
+        from substrata import stratified as st
+        from substrata import visualizations
+
+        d = tempfile.mkdtemp()
+        try:
+            rng = np.random.default_rng(2)
+            n = 200_000
+            dtype = np.dtype([("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("red", "u1"), ("green", "u1"), ("blue", "u1")])
+            rec = np.zeros(n, dtype)
+            rec["x"], rec["y"] = rng.uniform(0, 1, n), rng.uniform(0, 1, n)
+            rec["z"] = 0.3 * rec["y"]
+            rec["red"], rec["green"], rec["blue"] = (rec["x"] * 255).astype(np.uint8), 120, 60
+            src = os.path.join(d, "src.ply")
+            head = ("ply\nformat binary_little_endian 1.0\nelement vertex %d\nproperty float x\nproperty float y\n"
+                    "property float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n" % n)
+            with open(src, "wb") as f:
+                f.write(head.encode())
+                f.write(rec.tobytes())
+            ply = st.stratify_ply(src, os.path.join(d, "plot.ply"), cluster_size=20_000, progress=False)
+            anns = Annotations()
+            for i, xy in enumerate(([0.4, 0.4], [0.6, 0.55])):
+                a = Annotation(np.array([xy[0], xy[1], 0.3 * xy[1]]))
+                a.id = f"seg_{i}"
+                anns.append(a)
+            anns.reverse_transform(np.eye(4))
+            anns.load_stratified_neighborhoods(ply, radius=0.10, progress=False)
+            anns.measure_all("get_plane_angles", generate_image=False)
+            fig = visualizations.plane_angle_examples(anns, ids=["seg_0", "seg_1"], context_ply=ply, plan="ortho",
+                                                      view_m=0.4, cell_size=0.05, titles=False)
+            tops = fig.axes[:2]
+            self.assertTrue(all(len(ax.images) == 1 for ax in tops))                  # an image, not dots
+            self.assertTrue(all(ax.get_title() == "" for ax in tops))
+            self.assertEqual([t.get_text() for t in fig.legends[0].get_texts()],
+                             ["sampling sphere (10 cm radius)", "map cell (5 cm)"])
+            dots = visualizations.plane_angle_examples(anns, ids=["seg_0"], context_ply=ply, plan="points")
+            self.assertEqual(len(dots.axes[0].images), 0)
+        finally:
+            shutil.rmtree(d)
+
+
 if __name__ == "__main__":
     unittest.main()
 

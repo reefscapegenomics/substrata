@@ -14,6 +14,7 @@ not the submodules, which are an internal layout:
   overlays and annotated videos.
 - ``depth``: depth-regression and camera-residual figures.
 - ``terrain``: elevation angle, roughness, TPI and vector-dispersion figures.
+- ``slopes``: whole-slope figures (a slope as a block diagram).
 - ``gapfraction``: hemispherical gap-fraction images.
 - ``benthic``: benthic-fraction maps, their image-match crops and RGB
   statistics.
@@ -57,6 +58,7 @@ from substrata.visualizations.terrain import (
     plane_angle_examples, tpi_figure, visualize_elevation_angle, visualize_roughness,
     visualize_tpi, visualize_vector_dispersion,
 )
+from substrata.visualizations.slopes import slope_block
 from substrata.visualizations.gapfraction import (
     render_gap_fraction, render_gap_fraction_axes,
 )
@@ -104,4 +106,5 @@ __all__ = [
     "plane_angle_examples", "visualize_elevation_angle", "visualize_rgb_stats", "visualize_roughness",
     "visualize_tpi", "visualize_vector_dispersion", "write_camsync_sanity_pdf",
     "write_imagesync_report_pdf",
+    "slope_block",
 ]

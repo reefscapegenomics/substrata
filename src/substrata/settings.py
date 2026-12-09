@@ -66,6 +66,14 @@ MAX_DIST_FROM_ORIGIN_FOR_INTERCEPT_SEARCH = 5
 MAX_SEARCH_RADIUS_FOR_INTERCEPT_SEARCH = 0.1
 
 DEFAULT_INTERCEPT_SEARCH_RADIUS = 0.005
+# get_z_intercept(surface="top"): the top surface is the TOP_SURFACE_RANK-th highest candidate point, so a single
+# stray point above the surface does not decide it (as Occluder.first_hit takes the 3rd point along a ray)
+TOP_SURFACE_RANK = 3
+# Annotations.get_visibility_from_above: footprint radius, the height above a point at which a surface obstructs
+# it, and how far above the point to look (metres)
+VISIBILITY_RADIUS_M = 0.03
+VISIBILITY_THRESHOLD_M = 0.05
+VISIBILITY_MAX_HEIGHT_M = 2.0
 # substrata cams2annos (PointCloud.camera_targets): the ray through a photo's centre meets the cloud where a cloud
 # point is this close to it (metres; then 3x, up to the max, for a ray through a gap)
 CAMERA_TARGET_SEARCH_RADIUS = 0.003
@@ -280,6 +288,10 @@ TRAIN_ANN_COLUMNS = [
     "cam_gsd_mm",  # optional: ground resolution of the photo at the point (mm/px)
     "domain",  # optional: camera system of points mined from other photos (curate)
 ]
+# optional column of a training annotations CSV: "train" / "validation" / "test" fixes a point's split (instead of
+# the hash of its split_key); written for `substrata train --test-sets` (every --sets point "train", every
+# --test-sets point "test")
+TRAIN_SPLIT_COLUMN = "split"
 
 # CoralNet point exports (`substrata train --coralnet`)
 CORALNET_DEFAULT_PATTERN = "*.csv"

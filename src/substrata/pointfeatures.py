@@ -1077,7 +1077,9 @@ def read_training_points(
     label it excludes are skipped too; with ``None`` every labelled row is kept
     (``_cls`` None where unmapped) - features are extracted for all visible
     labels, like crops, so editing the map never needs re-extraction. The split
-    is drawn exactly as for crops (:func:`substrata.classification.split_for_id`).
+    is drawn exactly as for crops (:func:`substrata.classification.split_for_id`),
+    unless the row's ``settings.TRAIN_SPLIT_COLUMN`` names one (``train`` /
+    ``validation`` / ``test``; ``train --test-sets``).
     """
     from substrata import classification  # lazy (circular)
 
@@ -1097,7 +1099,9 @@ def read_training_points(
                 continue
             key = (r.get("split_key") or "").strip() or (r.get("id") or "").strip()
             r["_cls"] = cls
-            r["_split"] = classification.split_for_id(key, split)
+            fixed = (r.get(settings.TRAIN_SPLIT_COLUMN) or "").strip()
+            r["_split"] = (SPLIT_NAMES.index(fixed) if fixed in SPLIT_NAMES
+                           else classification.split_for_id(key, split))
             rows.append(r)
     return rows
 
@@ -1151,19 +1155,27 @@ def auto_scale_factor(
 
 def resolve_training_gsd(
     rows: Sequence[Dict[str, Any]], cache_path: Optional[str] = None,
+    extra_cache_path: Optional[str] = None,
 ) -> np.ndarray:
     """Ground resolution (mm/px) per training row, NaN where unknown.
 
-    Uses a ``cam_gsd_mm`` column when present, else
+    Uses a ``cam_gsd_mm`` column when present, else the cache (``cache_path``,
+    then ``extra_cache_path``, another classifier's, read only), else
     :func:`estimate_gsd_from_projects`; results are cached in ``cache_path``.
     """
-    cache: Dict[str, Optional[float]] = {}
-    if cache_path and os.path.isfile(cache_path):
-        try:
-            with open(cache_path) as f:
-                cache = json.load(f)
-        except (OSError, ValueError):
-            cache = {}
+    def _load(path):
+        if path and os.path.isfile(path):
+            try:
+                with open(path) as f:
+                    return json.load(f)
+            except (OSError, ValueError):
+                return {}
+        return {}
+
+    cache: Dict[str, Optional[float]] = _load(cache_path)
+    for k, v in _load(extra_cache_path).items():  # (a known value beats an unknown one)
+        if v is not None and cache.get(k) is None:
+            cache[k] = v
     out = np.full(len(rows), np.nan)
     todo = []
     for i, r in enumerate(rows):
@@ -1224,9 +1236,12 @@ class ScalePlan:
 def plan_training_scales(
     rows: Sequence[Dict[str, Any]], output_dir: str,
     feature_mm_px: Optional[float] = None, feature_scale: Optional[float] = None,
-    window: int = settings.POINT_WINDOW_PX,
+    window: int = settings.POINT_WINDOW_PX, feature_cache: Optional[str] = None,
 ) -> ScalePlan:
     """Choose the training resolution.
+
+    ``feature_cache``: another classifier folder whose ground-resolution cache is
+    read (read only) for points this folder has not resolved yet.
 
     ``feature_scale`` -> fixed scale. Otherwise ground resolutions are looked
     up (:func:`resolve_training_gsd`); with enough of them
@@ -1247,7 +1262,8 @@ def plan_training_scales(
                          f"fixed scale {s:.3f} (--feature-scale)", ref_w)
         return _width_scaled_domains(rows, plan, domain)
     gsd = resolve_training_gsd(
-        rows, os.path.join(output_dir, settings.POINT_FEATURES_DIR, "gsd_cache.json")
+        rows, os.path.join(output_dir, settings.POINT_FEATURES_DIR, "gsd_cache.json"),
+        extra_cache_path=feature_cache and os.path.join(feature_cache, settings.POINT_FEATURES_DIR, "gsd_cache.json"),
     )
     frac = float(np.isfinite(gsd[main]).mean()) if len(gsd) else 0.0
     if frac < settings.POINT_GSD_MIN_FRACTION:
@@ -1347,8 +1363,13 @@ def cached_features(
     model_loader: Callable[[], Any], window: int,
     batch_size: int = settings.POINT_BATCH_SIZE, n_jobs: int = -1,
     desc: str = "Point features", offsets: Optional[np.ndarray] = None,
+    extra_cache_path: Optional[str] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Features for keyed points, extracting only those not in the cache.
+
+    ``extra_cache_path``: another cache (e.g. another classifier's, ``train
+    --feature-cache``), read only: points missing from ``cache_path`` are taken
+    from it when it has their exact key (same point, photo, scale and offset).
 
     Keys include the scale (and window offset), so a changed resolution
     re-extracts. The cache is
@@ -1373,9 +1394,19 @@ def cached_features(
             have = {k: i for i, k in enumerate(z["keys"].tolist())}
         except (OSError, ValueError, KeyError):
             have, old = {}, None
-    missing = [i for i, k in enumerate(full_keys) if k not in have]
+    extra: Dict[str, int] = {}
+    extra_feats = None
+    if extra_cache_path and os.path.isfile(extra_cache_path):
+        try:
+            z = np.load(extra_cache_path, allow_pickle=False)
+            extra_feats = z["feats"]
+            extra = {k: i for i, k in enumerate(z["keys"].tolist())}
+        except (OSError, ValueError, KeyError):
+            extra, extra_feats = {}, None
+    missing = [i for i, k in enumerate(full_keys) if k not in have and k not in extra]
     n = len(full_keys)
-    dim = old.shape[1] if old is not None and len(old) else None
+    dim = (old.shape[1] if old is not None and len(old)
+           else extra_feats.shape[1] if extra_feats is not None and len(extra_feats) else None)
     feats = None
     ok = np.zeros(n, bool)
     if missing:
@@ -1394,6 +1425,9 @@ def cached_features(
     for i, k in enumerate(full_keys):
         if k in have:
             feats[i] = old[have[k]]
+            ok[i] = True
+        elif k in extra:  # (read only: copied into this cache below)
+            feats[i] = extra_feats[extra[k]]
             ok[i] = True
     if missing:
         # as stored (float16), so the result does not depend on the cache
@@ -1486,6 +1520,7 @@ def feature_statistics(feats: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
 def _calibration_features(
     rows: Sequence[Dict[str, Any]], scales: np.ndarray, output_dir: str,
     backbone: str, model_loader, window: int, batch_size: int, n_jobs: int,
+    feature_cache: Optional[str] = None,
 ) -> np.ndarray:
     """Features of random patches of the training photos (each photo at the
     median scale of its points)."""
@@ -1501,8 +1536,24 @@ def _calibration_features(
         [y for _p, _x, y in patches], sc,
         feature_cache_path(output_dir, backbone, window, "calibration"), model_loader,
         window, batch_size, n_jobs, desc="Calibration patches",
+        extra_cache_path=feature_cache and feature_cache_path(feature_cache, backbone, window, "calibration"),
     )
     return feats[ok]
+
+
+def _write_test_predictions(path: str, rows: Sequence[Dict[str, Any]], idx: np.ndarray, y: np.ndarray,
+                            pred: np.ndarray, probs: np.ndarray, classes: Sequence[str]) -> None:
+    """One row per test point: id, label, its training class, the prediction, its probability, the photo and
+    pixel, and every class's probability (``p_<class>``)."""
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["id", "label", "training_class", "predicted", "confidence", "cam_filepath", "cam_x", "cam_y"]
+                   + [f"p_{c}" for c in classes])
+        for i in idx:
+            r = rows[i]
+            w.writerow([r.get("id", ""), r.get("label", ""), y[i], pred[i], f"{probs[i].max():.4f}",
+                        r.get("cam_filepath", ""), r.get("cam_x", ""), r.get("cam_y", "")]
+                       + [f"{p:.4f}" for p in probs[i]])
 
 
 def evaluate_predictions(
@@ -1561,8 +1612,16 @@ def train_point_classifier(
     window: int = settings.POINT_WINDOW_PX,
     batch_size: int = settings.POINT_BATCH_SIZE, n_jobs: int = -1,
     hub_repo: Optional[str] = None, split_by: Optional[str] = None,
+    feature_cache: Optional[str] = None,
 ) -> Tuple[PointFeatureClassifier, Dict[str, Any]]:
     """Train and save a point-feature classifier from a training annotations CSV.
+
+    With a fixed split (the CSV's ``settings.TRAIN_SPLIT_COLUMN``, ``train
+    --test-sets``), the calibration statistics come from the training points'
+    photos only, and the test points' predictions are written to
+    ``test_predictions.csv`` in ``output_dir``. ``feature_cache``: another
+    classifier's folder whose cached features are reused (read only) for the
+    same points at the same resolution.
 
     Steps: read rows (label map, split) -> choose the resolution
     (:func:`plan_training_scales`) -> point features (cached, incremental) ->
@@ -1605,7 +1664,8 @@ def train_point_classifier(
             else:
                 feature_scale = float(prev.scale_factor)
             kept = os.path.basename(model_path)
-    plan = plan_training_scales(rows, output_dir, feature_mm_px, feature_scale, window)
+    plan = plan_training_scales(rows, output_dir, feature_mm_px, feature_scale, window,
+                                feature_cache=feature_cache)
     if kept:
         plan.description += (f"; kept from the existing {kept} (--feature-mm-px "
                              "or --feature-scale to change)")
@@ -1621,12 +1681,15 @@ def train_point_classifier(
         feature_cache_path(output_dir, backbone, window, "points"), loader, window,
         batch_size, n_jobs, desc="Point features",
         offsets=enabled_training_offsets(keys, window),
+        extra_cache_path=feature_cache and feature_cache_path(feature_cache, backbone, window, "points"),
     )
     domains = [(r.get("domain") or "").strip() for r in rows]
-    main = [i for i, d in enumerate(domains) if not d] or list(range(len(rows)))
+    fixed_split = any((r.get(settings.TRAIN_SPLIT_COLUMN) or "").strip() for r in rows)
+    main = [i for i, d in enumerate(domains)
+            if not d and not (fixed_split and rows[i]["_split"] != 0)] or list(range(len(rows)))
     calib = _calibration_features([rows[i] for i in main], plan.scales[main],
                                   output_dir, backbone, loader, window,
-                                  batch_size, n_jobs)
+                                  batch_size, n_jobs, feature_cache=feature_cache)
     if len(calib) < 2:
         calib = feats[ok]
     mean, std = feature_statistics(calib)
@@ -1670,6 +1733,9 @@ def train_point_classifier(
         if sel.any():
             evaluation[SPLIT_NAMES[s]] = evaluate_predictions(
                 y[sel].tolist(), pred[sel].tolist())
+    if fixed_split and (ok & (split == 2)).any():
+        _write_test_predictions(os.path.join(output_dir, "test_predictions.csv"), rows,
+                                np.flatnonzero(ok & (split == 2)), y, pred, probs, classes)
     counts = {name: Counter(y[ok & (split == s)].tolist())
               for s, name in enumerate(SPLIT_NAMES)}
     n_failed = int(sum(1 for r, good in zip(rows, ok) if r["_cls"] and not good))

@@ -1451,6 +1451,73 @@ def handle_cams2video(args):
     )
 
 
+def handle_blind_sample(args):
+    """substrata blind-sample: a stratified random sample of a classified map's cells (depth zone x mapped group),
+    written as a blind evaluation set to label without seeing the map, and its key (strata, inclusion
+    probabilities, the map's prediction) in .annos/blind_keys/ (a subfolder, so it is not listed as a set)."""
+    import pandas as pd
+
+    from substrata import accuracy, sidecars
+
+    seg = os.path.abspath(args.segmentation)
+    annos = os.path.dirname(seg)
+    plot_id = os.path.basename(annos)[: -len(".annos")] if annos.endswith(".annos") else os.path.basename(annos)
+    out = args.output or os.path.join(annos, f"{plot_id}_blind_eval.csv")
+    key_path = args.key or os.path.join(annos, "blind_keys", f"{plot_id}_blind_eval_KEY.csv")
+    if os.path.exists(out) and pd.read_csv(out)["label"].notna().any():
+        raise SystemExit(f"{out} has labels; not overwritten")
+    try:
+        shares = accuracy.parse_shares(args.share)
+    except ValueError as e:
+        raise SystemExit(str(e))
+    groups = None
+    if args.groups:
+        groups = pd.read_csv(args.groups).set_index("training_class")["reporting_group"].to_dict()
+    cells = pd.read_csv(seg, low_memory=False)
+    cells["depth"] = -cells["world_z"]  # (world frame: z up, 0 at the surface)
+    sample = accuracy.stratified_sample(cells, args.zones, shares, args.n, args.seed, groups=groups,
+                                        min_per_stratum=args.min_per_stratum)
+    blind, key = accuracy.blind_set_and_key(sample, f"{plot_id}_blind")
+    os.makedirs(os.path.dirname(key_path), exist_ok=True)
+    key.to_csv(key_path, index=False)
+    blind.to_csv(out, index=False)
+    sidecars.write_annotation_sidecar(out, dict(
+        type="blind_evaluation", plot_id=plot_id, purpose="evaluation_only", never_train=True,
+        source=os.path.basename(seg), n=len(blind), seed=args.seed, zones=list(args.zones), allocation=shares,
+        groups=os.path.basename(args.groups) if args.groups else None, min_per_stratum=args.min_per_stratum,
+        note="label without predictions; strata and inclusion probabilities in the key file (not here)"))
+    print(f"{plot_id}: {len(blind)} blind points -> {out}\nkey -> {key_path}")
+    print(sample.groupby("stratum").size().to_string())
+
+
+def handle_accuracy(args):
+    """substrata accuracy: a map's accuracy and error-adjusted cover from a labelled blind evaluation set and its key
+    (substrata.accuracy.map_accuracy): <set>_accuracy.csv, <set>_cover.csv, <set>_confusion.csv."""
+    import pandas as pd
+
+    from substrata import accuracy
+
+    blind = os.path.abspath(args.blind_set)
+    stem = os.path.splitext(os.path.basename(blind))[0]
+    key_path = args.key or os.path.join(os.path.dirname(blind), "blind_keys", f"{stem}_KEY.csv")
+    out_dir = args.output_dir or os.path.dirname(key_path)
+    groups = None
+    if args.groups:
+        groups = pd.read_csv(args.groups).set_index("training_class")["reporting_group"].to_dict()
+    try:
+        classes = [c.strip() for c in args.classes.split(",") if c.strip()] if args.classes else None
+        res = accuracy.map_accuracy(pd.read_csv(key_path), pd.read_csv(blind), groups=groups, classes=classes)
+    except ValueError as e:
+        raise SystemExit(str(e))
+    os.makedirs(out_dir, exist_ok=True)
+    for name in ("accuracy", "cover", "confusion"):
+        res[name].to_csv(os.path.join(out_dir, f"{stem}_{name}.csv"), index=name == "confusion")
+    a = res["accuracy"].set_index(["class", "measure"])
+    oa = a.loc[("OVERALL", "overall")]
+    print(f"{stem}: {int(oa['n'])} points ({len(res['dropped'])} left out: unknown or unmapped label); overall "
+          f"accuracy {oa['est']:.3f} ({oa['lo']:.3f}-{oa['hi']:.3f}). Tables in {out_dir}")
+
+
 def handle_intercepts(args):
     """Compute Z-intercepts over a grid and save them to CSV.
 
@@ -1551,7 +1618,8 @@ def handle_intercepts(args):
     # Sample random XY points inside cells and compute intercepts
     random_points = measurements.generate_random_xy_points_within_cells(bboxes, 1, 0)
     intercepts = init.pcd.get_z_intercepts(
-        random_points, args.search_radius, always_return=True, id_prefix=init.id
+        random_points, args.search_radius, always_return=True, id_prefix=init.id,
+        surface=getattr(args, "surface", "median"),
     )
 
     # Save the grid image and intercepts CSV, plus the CSV's sidecar YAML
@@ -1573,6 +1641,7 @@ def handle_intercepts(args):
         "box_length": float(args.box_length),
         "box_width": float(args.box_width),
         "search_radius": float(args.search_radius),
+        "surface": getattr(args, "surface", "median"),
         "position": [x0, y0] if getattr(args, "position", None) else "auto",
         "slope_elevation_deg": float(slope_elev) if slope else None,
         "bbox_orig": bbox_orig,
@@ -5414,6 +5483,8 @@ def handle_train(args):
         missing = [p for p in csv_files if not os.path.isfile(p)]
         if missing:
             raise SystemExit(f"Annotation CSV(s) of {args.sets} not found: {', '.join(missing[:5])}")
+    elif getattr(args, "test_sets", None):
+        raise SystemExit("--test-sets needs --sets (the training sets).")
     else:
         csv_files = sorted(
             f
@@ -5424,6 +5495,17 @@ def handle_train(args):
         raise SystemExit(
             f"No annotation CSVs match {pattern!r} in {csv_path}."
         )
+    test_files = None
+    if getattr(args, "test_sets", None):  # an external test set: these points are the test split
+        with open(args.test_sets) as f:
+            test_files = [os.path.abspath(ln.strip()) for ln in f if ln.strip() and not ln.startswith("#")]
+        missing = [p for p in test_files if not os.path.isfile(p)]
+        if missing:
+            raise SystemExit(f"Annotation CSV(s) of {args.test_sets} not found: {', '.join(missing[:5])}")
+        both = set(test_files) & set(csv_files)
+        if both:
+            raise SystemExit(f"In both --sets and --test-sets: {', '.join(sorted(both)[:5])}")
+        csv_files = csv_files + test_files
 
     # the annotation files read (substrata-curate can edit their labels)
     from substrata import curation as _cur
@@ -5580,7 +5662,7 @@ def handle_train(args):
             prompt=(interactive and not assume_yes),
             min_conf=min_conf, conf_strict=conf_is_strict,
             curation=curation_store, curation_stats=curation_applied,
-            skipped=skipped, split_by=split_by,
+            skipped=skipped, split_by=split_by, test_files=test_files,
         )
     )
     if skipped["not_in_training"]:
@@ -5696,6 +5778,7 @@ def handle_train(args):
                 ann_path, label_map, output_dir, model_file, backbone=args.arch,
                 feature_mm_px=args.feature_mm_px, feature_scale=args.feature_scale,
                 batch_size=args.batch_size, n_jobs=args.jobs, split_by=split_by,
+                feature_cache=getattr(args, "feature_cache", None),
             )
         except (ValueError, FileNotFoundError) as e:
             raise SystemExit(str(e))
@@ -5714,7 +5797,8 @@ def handle_train(args):
             ("Window (model px)", clf.window),
             ("Probe C (CV folds grouped by photo)", clf.meta.get("probe_C")),
             ("Calibration patches", clf.meta.get("n_calibration_patches")),
-            ("Train/val/test split (%)", "/".join(map(str, settings.TRAIN_SPLIT))),
+            ("Train/val/test split (%)", "/".join(map(str, settings.TRAIN_SPLIT)) if not test_files
+             else f"all --sets points train, --test-sets ({len(test_files)} file(s)) test"),
         ] + selection_info
         summary_pdf = os.path.join(output_dir, settings.TRAIN_SUMMARY_FILE)
         classification.write_training_summary_pdf(
@@ -5727,9 +5811,17 @@ def handle_train(args):
                 run["evaluation"]["validation"], "validation",
                 pdf_path=os.path.join(output_dir, "validation_points_stats.pdf"),
             )
+        if test_files and "test" in run["evaluation"]:
+            pointfeatures.report_point_evaluation(
+                run["evaluation"]["test"], "test (--test-sets)",
+                pdf_path=os.path.join(output_dir, "test_points_stats.pdf"),
+            )
+            print(f"Wrote test predictions: {os.path.join(output_dir, 'test_predictions.csv')}")
         return
 
     # --- Step 5: train ---
+    if test_files:
+        raise SystemExit("--test-sets is only for point-feature classifiers (--arch dinov2 ...).")
     learn = classification.train_classifier(
         output_dir, model_file, label_map, arch=args.arch, epochs=args.epochs,
         pretrained_weights=args.pretrained_weights, crop_size=crop_size,
@@ -7216,6 +7308,39 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional explicit input PLY path (overrides initializer).",
     )
 
+    # blind-sample
+    p_bs = subparsers.add_parser(
+        "blind-sample",
+        help="Draw a blind evaluation set from a classified map (stratified by depth zone x mapped group).",
+    )
+    p_bs.add_argument("segmentation", help="The map's points CSV (substrata segment), in <plot>.annos/.")
+    p_bs.add_argument("--zones", type=float, nargs="+", required=True, metavar="M",
+                      help="Depth zone edges (m), e.g. 0 30 45 60 80 200.")
+    p_bs.add_argument("--share", action="append", required=True, metavar="GROUP=FRACTION",
+                      help="Share of the points for a group (repeat); REST: every other group, e.g. "
+                           "--share ACROPORA=0.4 --share REST=0.3.")
+    p_bs.add_argument("--groups", default=None, metavar="CSV",
+                      help="Class -> group (columns training_class, reporting_group); default the classes.")
+    p_bs.add_argument("--n", type=int, default=250, help="Points (default 250).")
+    p_bs.add_argument("--seed", type=int, required=True, help="Random seed (the same sample again).")
+    p_bs.add_argument("--min-per-stratum", dest="min_per_stratum", type=int, default=3,
+                      help="Fewest points per stratum (default 3).")
+    p_bs.add_argument("--output", default=None, help="Default <plot>.annos/<plot>_blind_eval.csv.")
+    p_bs.add_argument("--key", default=None, help="Default <plot>.annos/blind_keys/<plot>_blind_eval_KEY.csv.")
+
+    # accuracy
+    p_acc = subparsers.add_parser(
+        "accuracy",
+        help="A map's accuracy and error-adjusted cover from a labelled blind evaluation set (Stehman 2014).",
+    )
+    p_acc.add_argument("blind_set", help="The labelled blind evaluation set (substrata blind-sample).")
+    p_acc.add_argument("--key", default=None, help="Its key (default <set folder>/blind_keys/<set>_KEY.csv).")
+    p_acc.add_argument("--groups", default=None, metavar="CSV",
+                       help="Class -> group (columns training_class, reporting_group); default the classes.")
+    p_acc.add_argument("--classes", default=None, metavar="GROUP,GROUP,...",
+                       help="Groups to report, in order, comma-separated (default all that occur).")
+    p_acc.add_argument("--output-dir", dest="output_dir", default=None, help="Default the key's folder.")
+
     # align
     p_align = subparsers.add_parser(
         "align",
@@ -7370,6 +7495,13 @@ def build_parser() -> argparse.ArgumentParser:
         dest="slope",
         action="store_true",
         help="Apply along-slope transform to pointcloud before processing.",
+    )
+    p_intercepts.add_argument(
+        "--surface", dest="surface", choices=["median", "top"], default="median",
+        help="Height of an intercept from the cloud points within --search-radius: 'median' (default; under an "
+             "overhang it can fall on the surface below) or 'top', the surface seen from straight above (the "
+             "settings.TOP_SURFACE_RANK-th highest point). With --slope, heights are along the slope normal. "
+             "Not used with --depth-range.",
     )
     p_intercepts.add_argument(
         "--depth-range", dest="depth_range", type=float, nargs=2, default=None, metavar=("MIN", "MAX"),
@@ -8760,6 +8892,18 @@ def build_parser() -> argparse.ArgumentParser:
              "line (any folders; instead of PATTERN / --csv-path).",
     )
     p_train.add_argument(
+        "--test-sets", dest="test_sets", type=str, default=None, metavar="FILE",
+        help="With --sets: a text file listing annotation CSVs whose points are the test set (e.g. another site). "
+             "Every --sets point is then trained on (no validation split), and the test points are predicted: "
+             "test_points_stats.pdf and test_predictions.csv (one row per point, with class probabilities). "
+             "Point-feature classifiers only.",
+    )
+    p_train.add_argument(
+        "--feature-cache", dest="feature_cache", type=str, default=None, metavar="DIR",
+        help="Another classifier's folder whose cached point features are reused (read only) for the same "
+             "points at the same resolution, instead of extracting them again.",
+    )
+    p_train.add_argument(
         "--label-map",
         dest="label_map",
         type=str,
@@ -9211,6 +9355,8 @@ def main():
         "firefish": handle_firefish,
         "cams2video": handle_cams2video,
         "intercepts": handle_intercepts,
+        "blind-sample": handle_blind_sample,
+        "accuracy": handle_accuracy,
         "cams2annos": handle_cams2annos,
         "cams-to-annos": handle_cams2annos,
         "intercepts-plot": handle_intercepts_plot,

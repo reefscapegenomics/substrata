@@ -14,6 +14,7 @@ point normals when the cloud has them, otherwise towards +Z.
 
 # Standard Library
 import sys
+import warnings
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Tuple, Union
@@ -437,11 +438,179 @@ def tpi_grid(z, window_cells, min_valid=0.7):
     return out
 
 
+def dem(points, cell_m):
+    """Digital elevation model of the top surface of a point cloud: the highest point per ``cell_m`` XY cell.
+
+    Strictly a surface model (corals included, not bare ground), the usual meaning of a reef DEM. The grid is
+    aligned to multiples of ``cell_m``: row ``j``, column ``i`` covers x in ``[x0 + i * cell_m, x0 + (i + 1) *
+    cell_m)`` and y in ``[y0 + j * cell_m, ...)`` (row 0 = lowest y), as :meth:`Segmentation.dem
+    <substrata.segmentation.Segmentation.dem>` for a classified map.
+
+    Args:
+        points: (N, 3) world-frame points (or an object with ``points``); z up, in metres.
+        cell_m: Cell size (m).
+
+    Returns:
+        tuple: ``(z, (x0, y0))``: the (ny, nx) height grid (NaN = no point) and the world XY of its corner.
+    """
+    pts = np.asarray(getattr(points, "points", points), dtype=float)
+    lo = np.floor(pts[:, :2].min(0) / cell_m) * cell_m
+    ij = np.floor((pts[:, :2] - lo) / cell_m).astype(np.int64)
+    ny, nx = int(ij[:, 1].max()) + 1, int(ij[:, 0].max()) + 1
+    z = np.full(ny * nx, -np.inf)
+    np.maximum.at(z, ij[:, 1] * nx + ij[:, 0], pts[:, 2])
+    z = z.reshape(ny, nx)
+    z[~np.isfinite(z)] = np.nan
+    return z, (float(lo[0]), float(lo[1]))
+
+
+def _fill_nearest(z):
+    """``z`` with each NaN cell set to its nearest filled cell."""
+    from scipy import ndimage
+
+    empty = ~np.isfinite(z)
+    if not empty.any():
+        return z
+    _, (ri, ci) = ndimage.distance_transform_edt(empty, return_indices=True)
+    return z[ri, ci]
+
+
+def vrm_grid(z, cell_m, window=3):
+    """Vector ruggedness measure of each cell of a height grid (Sappington et al. 2007).
+
+    The unit normals of the surface (from the gradient; empty cells filled from the nearest cell first) are summed
+    over a ``window`` x ``window`` neighbourhood: VRM = 1 - |sum| / n. 0 is a plane at any slope; it grows with the
+    dispersion of the surface's orientation, independently of the slope itself.
+
+    Args:
+        z: (ny, nx) height grid (NaN = no data), e.g. from :func:`dem`.
+        cell_m: Cell size (m).
+        window: Neighbourhood side (cells).
+
+    Returns:
+        (ny, nx) VRM, NaN where ``z`` is NaN.
+    """
+    from scipy import ndimage
+
+    gy, gx = np.gradient(_fill_nearest(np.asarray(z, dtype=float)), cell_m)
+    n = np.stack([-gx, -gy, np.ones_like(gx)])
+    n /= np.linalg.norm(n, axis=0)
+    vrm = 1 - np.linalg.norm(np.stack([ndimage.uniform_filter(c, window, mode="nearest") for c in n]), axis=0)
+    vrm[~np.isfinite(z)] = np.nan
+    return vrm
+
+
+def rugosity_height_fractal(z, cell_m, windows=(2, 4, 8, 16, 32)):
+    """Rugosity R, height range H and fractal dimension D of one surface patch (Torres-Pulliza et al. 2020).
+
+    Measured about the patch's least-squares plane (its overall slope removed):
+
+    - R: area of the surface triangulated over the grid (two triangles per square of four filled cells) over its
+      planar area.
+    - H: height range, 1st to 99th percentile (m).
+    - D: 3 minus the slope of log(mean height range in square windows) against log(window side), for windows of
+      ``windows`` cells (default 10-160 cm on a 5 cm grid); NaN with fewer than three usable windows.
+
+    Args:
+        z: (n, n) height grid of the patch (NaN = no data).
+        cell_m: Cell size (m).
+        windows: Window sides for D (cells).
+
+    Returns:
+        tuple: ``(R, H, D)``.
+    """
+    z = np.asarray(z, dtype=float)
+    valid = np.isfinite(z)
+    if valid.sum() < 3:
+        return np.nan, np.nan, np.nan
+    yy, xx = np.mgrid[0:z.shape[0], 0:z.shape[1]] * cell_m
+    A = np.c_[np.ones(valid.sum()), xx[valid], yy[valid]]
+    coef = np.linalg.lstsq(A, z[valid], rcond=None)[0]
+    r = np.where(valid, z - (coef[0] + coef[1] * xx + coef[2] * yy), np.nan)
+
+    p00, p10, p01, p11 = r[:-1, :-1], r[:-1, 1:], r[1:, :-1], r[1:, 1:]
+    full = np.isfinite(p00) & np.isfinite(p10) & np.isfinite(p01) & np.isfinite(p11)
+
+    def tri(za, zb, zc, ax, ay, bx, by, cx, cy):
+        u = np.stack([np.full_like(za, bx - ax), np.full_like(za, by - ay), zb - za])
+        v = np.stack([np.full_like(za, cx - ax), np.full_like(za, cy - ay), zc - za])
+        return 0.5 * np.linalg.norm(np.cross(u, v, axis=0), axis=0)
+
+    c = cell_m
+    area = tri(p00, p10, p11, 0, 0, c, 0, c, c) + tri(p00, p11, p01, 0, 0, c, c, 0, c)
+    R = area[full].sum() / (full.sum() * c * c) if full.any() else np.nan
+    H = np.nanpercentile(r, 99) - np.nanpercentile(r, 1)
+    hr = []
+    for w in windows:
+        m_y, m_x = r.shape[0] // w, r.shape[1] // w
+        blk = r[:m_y * w, :m_x * w].reshape(m_y, w, m_x, w)
+        with np.errstate(all="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            hr.append(np.nanmean(np.nanmax(blk, axis=(1, 3)) - np.nanmin(blk, axis=(1, 3))))
+    hr = np.array(hr)
+    good = np.isfinite(hr) & (hr > 0)
+    D = 3 - np.polyfit(np.log(np.array(windows)[good] * c), np.log(hr[good]), 1)[0] if good.sum() >= 3 else np.nan
+    return R, H, D
+
+
+def patch_complexity(z, cell_m, size_m=2.0, windows=(2, 4, 8, 16, 32)):
+    """Structural complexity of square patches of a height grid: VRM (:func:`vrm_grid`, mean over the patch's
+    filled cells; the grid's normals are computed over the whole grid, so patch edges see their neighbours) and R,
+    H, D (:func:`rugosity_height_fractal`).
+
+    Patches of ``size_m`` (rounded to whole cells) tile the grid from its corner (row 0, column 0); only whole
+    patches with at least one filled cell are returned. On a grid from :meth:`Segmentation.dem
+    <substrata.segmentation.Segmentation.dem>` the patch ids are those of :meth:`Segmentation.patch_cover
+    <substrata.segmentation.Segmentation.patch_cover>`, so the two tables join.
+
+    Args:
+        z: (ny, nx) height grid (NaN = no data), e.g. from :func:`dem`.
+        cell_m: Cell size (m).
+        size_m: Patch side (m).
+        windows: Window sides for D (cells).
+
+    Returns:
+        DataFrame indexed by ``patch`` (``iy * patches per row + ix``) with ``ix``, ``iy`` (patch column, row),
+        ``vrm``, ``R``, ``H``, ``D``.
+    """
+    import pandas as pd
+
+    z = np.asarray(z, dtype=float)
+    P = max(1, int(round(size_m / cell_m)))
+    npy, npx = z.shape[0] // P, z.shape[1] // P
+    vrm = vrm_grid(z, cell_m)
+    rows = []
+    for iy in range(npy):
+        for ix in range(npx):
+            sl = (slice(iy * P, (iy + 1) * P), slice(ix * P, (ix + 1) * P))
+            if not np.isfinite(z[sl]).any():
+                continue
+            R, H, D = rugosity_height_fractal(z[sl], cell_m, windows)
+            rows.append({"patch": iy * npx + ix, "ix": ix, "iy": iy, "vrm": float(np.nanmean(vrm[sl])),
+                         "R": R, "H": H, "D": D})
+    return pd.DataFrame(rows, columns=["patch", "ix", "iy", "vrm", "R", "H", "D"]).set_index("patch")
+
+
+def downslope_azimuth(points) -> float:
+    """Compass azimuth (degrees clockwise from +y) of the steepest descent of the plane fitted to *points*.
+
+    Args:
+        points: (N, 3) world-frame points (or an object with ``points``); z up.
+
+    Returns:
+        Azimuth in degrees, 0-360.
+    """
+    pts = np.asarray(getattr(points, "points", points), dtype=float)
+    A = np.c_[pts[:, 0], pts[:, 1], np.ones(len(pts))]
+    gx, gy, _ = np.linalg.lstsq(A, pts[:, 2], rcond=None)[0]
+    return float(np.degrees(np.arctan2(-gx, -gy)) % 360)
+
+
 def smoothed_surface_normals(points, query_xy, window_m=8.0, cell_m=0.25):
     """Upward unit normals of a smoothed top surface at given XY positions.
 
-    The surface is the top-down elevation model of ``points``: the highest z
-    per ``cell_m`` XY cell, empty cells filled from the nearest filled cell,
+    The surface is the top-down elevation model of ``points`` (:func:`dem`: the
+    highest z per ``cell_m`` XY cell), empty cells filled from the nearest filled cell,
     then a moving average over ``window_m`` (a square of ``window_m / cell_m``
     cells). Its gradient at each query position gives the normal
     ``(-dz/dx, -dz/dy, 1)`` normalised. With ``window_m`` well above the size
@@ -465,19 +634,11 @@ def smoothed_surface_normals(points, query_xy, window_m=8.0, cell_m=0.25):
     out = np.full((len(q), 3), np.nan)
     if len(pts) == 0 or len(q) == 0:
         return out
-    lo = np.floor(pts[:, :2].min(0) / cell_m) * cell_m
-    ij = np.floor((pts[:, :2] - lo) / cell_m).astype(np.int64)
-    ny, nx = int(ij[:, 1].max()) + 1, int(ij[:, 0].max()) + 1
-    flat = ij[:, 1] * nx + ij[:, 0]
-    dem = np.full(ny * nx, -np.inf)
-    np.maximum.at(dem, flat, pts[:, 2])
-    dem = dem.reshape(ny, nx)
-    empty = ~np.isfinite(dem)
-    if empty.any():
-        _, (ri, ci) = ndimage.distance_transform_edt(empty, return_indices=True)
-        dem = dem[ri, ci]
+    z, lo = dem(pts, cell_m)
+    lo = np.asarray(lo)
+    ny, nx = z.shape
     size = max(int(round(window_m / cell_m)), 1)
-    trend = ndimage.uniform_filter(dem, size=size, mode="nearest")
+    trend = ndimage.uniform_filter(_fill_nearest(z), size=size, mode="nearest")
     gy, gx = np.gradient(trend, cell_m)
     qi = np.floor((q - lo) / cell_m).astype(np.int64)
     ok = (qi[:, 0] >= 0) & (qi[:, 0] < nx) & (qi[:, 1] >= 0) & (qi[:, 1] < ny)

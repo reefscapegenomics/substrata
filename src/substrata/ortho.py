@@ -87,6 +87,15 @@ def _cloud_units(pcd, units: Optional[str]) -> str:
     return "m" if getattr(pcd, "scale_factor", None) is not None else "units"
 
 
+def _subset_cloud(pcd, keep: np.ndarray):
+    """A SimplePointCloud of the points, colours and normals of *pcd* where *keep*."""
+    from substrata.pointclouds import SimplePointCloud
+
+    get = lambda name: (np.asarray(getattr(pcd, name))[keep]                     # noqa: E731
+                        if getattr(pcd, name, None) is not None and len(getattr(pcd, name)) == len(keep) else None)
+    return SimplePointCloud(np.asarray(pcd.points)[keep], get("colors"), normals=get("normals"))
+
+
 def _display_rotation(display_rotation: int, rotation: Optional[int]) -> int:
     """The display rotation in degrees, accepting the old ``rotation`` keyword."""
     if rotation is not None:
@@ -125,6 +134,8 @@ class OrthoMap:
         units: Length unit of the coordinates (``"m"`` or ``"units"``).
         width: Image width in pixels.
         height: Image height in pixels.
+        surface_xyz: With ``color_mode="surface"``, the world position of the
+            point shown in each pixel ``(H, W, 3)``, NaN where empty; else None.
     """
 
     def __init__(
@@ -138,6 +149,10 @@ class OrthoMap:
         mask_bbox=None,
         units: Optional[str] = None,
         rotation: Optional[int] = None,
+        shading: float = 0.0,
+        light: Optional[Union[List[float], np.ndarray]] = None,
+        view_matrix: Optional[np.ndarray] = None,
+        view_distance: Optional[float] = None,
     ) -> None:
         """Initialize an OrthoMap from a point cloud.
 
@@ -163,7 +178,11 @@ class OrthoMap:
                 point (Rec. 709 luma), which favours lit upper surfaces
                 over darker points below or behind them and gives a
                 brighter, crisper image (at the cost of more sensitivity
-                to stray bright points).
+                to stray bright points). ``"surface"`` takes the point
+                nearest the viewer (highest along *up_vector*): the surface
+                seen from that direction, with what lies behind it hidden
+                (top-down: the top surface; oblique views, see
+                :meth:`from_view`). It also records :attr:`surface_xyz`.
             mask_bbox: Optional ``([xmin, ymin], [xmax, ymax])`` box in the
                 projected frame (world XY for the default top-down view),
                 e.g. the output of
@@ -173,12 +192,32 @@ class OrthoMap:
             units: Length unit for labels (default: ``"m"`` for a cloud with
                 a ``scale_factor``, else ``"units"``).
             rotation: Old name of *display_rotation* (deprecated).
+            shading: Relief shading from the point normals, 0 (none) to 1:
+                each colour is scaled by the cosine between its normal and
+                *light* (relative to the 90th percentile), mixed in with this
+                weight. Needs normals on *pcd*.
+            light: Light direction in the view frame (x right, y up, z
+                towards the viewer); default from the upper left.
+            view_matrix: A 3x3 world-to-view rotation (rows: image right,
+                image up, towards the viewer), in place of *up_vector*; see
+                :meth:`from_view`.
+            view_distance: Perspective instead of a parallel view: the camera
+                sits this far (cloud units) from the centre of the cloud,
+                towards the viewer, and nearer things appear larger. The
+                resolution then holds at the depth of the centre; *mask_bbox*
+                is in the projected frame.
         """
-        if color_mode not in ("mean", "brightest"):
+        if color_mode not in ("mean", "brightest", "surface"):
             raise ValueError(
-                f"color_mode must be 'mean' or 'brightest', got {color_mode!r}"
+                f"color_mode must be 'mean', 'brightest' or 'surface', got {color_mode!r}"
             )
         self.color_mode = color_mode
+        if view_matrix is not None:
+            view_matrix = np.asarray(view_matrix, dtype=np.float64)
+            if view_matrix.shape != (3, 3) or not np.allclose(view_matrix @ view_matrix.T, np.eye(3), atol=1e-6) \
+                    or np.linalg.det(view_matrix) < 0:
+                raise ValueError("view_matrix must be a 3x3 rotation (orthonormal rows, determinant +1)")
+            up_vector = view_matrix[2]
         if up_vector is None:
             up_vector = np.array([0.0, 0.0, 1.0])
         up = np.asarray(up_vector, dtype=np.float64)
@@ -187,11 +226,21 @@ class OrthoMap:
         self.units = _cloud_units(pcd, units)
 
         self.display_rotation = _display_rotation(display_rotation, rotation)
-        self.rotation: np.ndarray = self._rotation_to_z(up)
+        self.rotation: np.ndarray = view_matrix if view_matrix is not None else self._rotation_to_z(up)
         points = np.asarray(pcd.points)
         rotated = (self.rotation @ points.T).T
+        self._perspective = None
+        if view_distance is not None:                            # camera on the view axis through the centre
+            c = 0.5 * (rotated.min(0) + rotated.max(0))
+            self._perspective = (float(view_distance), c)
+            rotated = self._perspective_project(rotated)
+            front = np.isfinite(rotated[:, 0])
+            if not front.all():
+                points, rotated, pcd = points[front], rotated[front], _subset_cloud(pcd, front)
         xs, ys, zs = rotated[:, 0], rotated[:, 1], rotated[:, 2]
         colors = self._get_colors(pcd, len(points))
+        if shading:
+            colors = self._shade(pcd, colors, self.rotation, shading, light)
 
         self.mask_bbox = None
         if mask_bbox is not None:
@@ -201,6 +250,7 @@ class OrthoMap:
             if not keep.any():
                 raise ValueError("OrthoMap: no points inside mask_bbox")
             xs, ys, zs, colors = xs[keep], ys[keep], zs[keep], colors[keep]
+            points = points[keep]
         else:
             min_x, max_x = float(xs.min()), float(xs.max())
             min_y, max_y = float(ys.min()), float(ys.max())
@@ -214,13 +264,20 @@ class OrthoMap:
             )
         )
 
-        self.image: np.ndarray = self._rasterize(
-            xs, ys, colors,
-            min_x, min_y,
-            self.resolution,
-            self.width, self.height,
-            color_mode=color_mode,
-        )
+        self.surface_xyz: Optional[np.ndarray] = None
+        if color_mode == "surface":
+            self.image, top = self._rasterize_surface(
+                xs, ys, zs, colors, min_x, min_y, self.resolution, self.width, self.height)
+            self.surface_xyz = np.full((self.height, self.width, 3), np.nan)
+            self.surface_xyz[top >= 0] = np.asarray(points, dtype=np.float64)[top[top >= 0]]
+        else:
+            self.image: np.ndarray = self._rasterize(
+                xs, ys, colors,
+                min_x, min_y,
+                self.resolution,
+                self.width, self.height,
+                color_mode=color_mode,
+            )
         self.z_profile = self._depth_profile(ys, zs, min_y, max_y)
 
         logger.info(
@@ -231,6 +288,101 @@ class OrthoMap:
     # ------------------------------------------------------------------
     # Representation
     # ------------------------------------------------------------------
+
+    @classmethod
+    def from_view(
+        cls,
+        pcd: Union[PointCloud, SimplePointCloud],
+        azimuth: float = 0.0,
+        elevation: float = 90.0,
+        color_mode: str = "surface",
+        distance: Optional[float] = None,
+        **kwargs,
+    ) -> "OrthoMap":
+        """An OrthoMap seen from a compass direction and an angle above the horizontal, with world up kept up.
+
+        A parallel (axonometric) view: the camera looks toward *azimuth* (degrees clockwise from +y, e.g. 0 =
+        towards +y, 90 = towards +x), *elevation* degrees down from the horizontal (90 = straight down, then
+        *azimuth* is the direction shown at the top of the image). The image is turned so vertical lines in the
+        world stay vertical on the page. By default each pixel shows the surface nearest the camera
+        (``color_mode="surface"``), and :attr:`surface_xyz` gives its world position; :meth:`project` places any
+        world point on the image.
+
+        Args:
+            pcd: Point cloud (world frame, z up).
+            azimuth: Viewing direction (degrees).
+            elevation: Angle of the view below the horizontal (degrees).
+            color_mode: As for :class:`OrthoMap`.
+            distance: Perspective: the camera's distance from the centre of the cloud (cloud units); default a
+                parallel view.
+            **kwargs: Other :class:`OrthoMap` arguments (``pixel_width``, ``shading``, ``mask_bbox`` ...).
+
+        Returns:
+            OrthoMap
+        """
+        az, el = np.radians(azimuth), np.radians(elevation)
+        f = np.array([np.sin(az) * np.cos(el), np.cos(az) * np.cos(el), -np.sin(el)])   # into the scene
+        if abs(f[2]) > 1 - 1e-9:                                   # straight down: azimuth at the top
+            up_img = np.array([np.sin(az), np.cos(az), 0.0])
+            right = np.cross(up_img, [0.0, 0.0, 1.0])
+        else:
+            right = np.cross(f, [0.0, 0.0, 1.0])
+            right /= np.linalg.norm(right)
+            up_img = np.cross(right, f)
+        return cls(pcd, view_matrix=np.vstack([right, up_img, -f]), color_mode=color_mode, view_distance=distance,
+                   **kwargs)
+
+    def _perspective_project(self, rotated: np.ndarray) -> np.ndarray:
+        """View-frame coordinates under perspective: x and y scaled by distance / depth about the centre (depth
+        measured from the camera along the view axis); z kept, so nearer is still higher. Behind the camera: NaN."""
+        dist, c = self._perspective
+        depth = dist - (rotated[:, 2] - c[2])
+        k = np.where(depth > 1e-6 * dist, dist / np.maximum(depth, 1e-12), np.nan)
+        out = rotated.copy()
+        out[:, 0] = c[0] + (rotated[:, 0] - c[0]) * k
+        out[:, 1] = c[1] + (rotated[:, 1] - c[1]) * k
+        return out
+
+    def show_with_profiles(self, seg, profile, colours, **kwargs) -> dict:
+        """This (top-down, slope running down the image) map beside composition and cover profiles on a shared
+        along-slope axis; see :func:`substrata.visualizations.slopes.strip_with_profiles` for the arguments.
+
+        Returns:
+            dict: the axes and the depth-to-distance function.
+        """
+        from substrata.visualizations.slopes import strip_with_profiles
+
+        return strip_with_profiles(self, seg, profile, colours, **kwargs)
+
+    @staticmethod
+    def _shade(pcd, colors: np.ndarray, rotation: np.ndarray, strength: float, light) -> np.ndarray:
+        """*colors* scaled by Lambert shading of the normals (light in the view frame), mixed in by *strength*."""
+        normals = getattr(pcd, "normals", None)
+        if normals is None or len(normals) != len(colors):
+            raise ValueError("shading needs normals on the point cloud")
+        n = np.asarray(normals, dtype=np.float64)
+        n = n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
+        n[n @ rotation[2] < 0] *= -1                               # normals facing the viewer
+        lv = np.asarray(light if light is not None else [-0.5, 0.5, 0.7], dtype=np.float64)
+        lam = np.clip(n @ (rotation.T @ (lv / np.linalg.norm(lv))), 0, 1)
+        scale = (1 - strength) + strength * lam / max(np.quantile(lam, 0.9), 1e-6)
+        return np.clip(np.asarray(colors, dtype=np.float64) * scale[:, None], 0, 1)
+
+    @staticmethod
+    def _rasterize_surface(xs, ys, zs, colors, min_x, min_y, resolution, width, height):
+        """Per pixel, the point with the highest *zs* (nearest the viewer): ``(image uint8, index of that point or
+        -1)``; empty pixels white."""
+        ix = np.clip(((xs - min_x) / resolution).astype(int), 0, width - 1)
+        iy = np.clip(height - 1 - ((ys - min_y) / resolution).astype(int), 0, height - 1)
+        flat = iy * width + ix
+        order = np.lexsort((-zs, flat))
+        first = order[np.r_[True, flat[order][1:] != flat[order][:-1]]]
+        top = np.full(height * width, -1, dtype=np.int64)
+        top[flat[first]] = first
+        img = np.ones((height * width, 3))
+        img[flat[first]] = np.asarray(colors, dtype=np.float64)[first]
+        img = (np.clip(img, 0, 1) * 255).astype(np.uint8).reshape(height, width, 3)
+        return img, top.reshape(height, width)
 
     def __repr__(self) -> str:
         """Return a concise summary of the ortho map."""
@@ -269,6 +421,8 @@ class OrthoMap:
         if single:
             coords = coords[np.newaxis, :]
         rotated = (self.rotation @ coords.T).T
+        if getattr(self, "_perspective", None) is not None:
+            rotated = self._perspective_project(rotated)
         px = (rotated[:, 0] - self.origin[0]) / self.resolution
         py = self.height - (rotated[:, 1] - self.origin[1]) / self.resolution
         result = np.column_stack([px, py])
@@ -378,11 +532,45 @@ class OrthoMap:
             self._fill_local_mean(todo, empty, local_mean_sigma_m)
         else:
             self._fill_average(todo, empty)
+        if getattr(self, "surface_xyz", None) is not None:      # positions of filled pixels: nearest surface
+            from scipy import ndimage
+            known = np.isfinite(self.surface_xyz[..., 0])
+            _, (ri, ci) = ndimage.distance_transform_edt(~known, return_indices=True)
+            self.surface_xyz[todo] = self.surface_xyz[ri[todo], ci[todo]]
         logger.info(
             "Filled %d gap pixels (holes <= %s px, method=%s)",
             n_fill, max_gap_px, method,
         )
         return n_fill
+
+    def close_gaps(self, width_px: int = 6) -> int:
+        """Fill empty pixels in narrow notches and slits of the raster, including those open to the background,
+        from the nearest filled pixel.
+
+        Gaps up to about 2 x *width_px* wide inside the outline of the filled area (its morphological closing
+        with *width_px* iterations, holes filled) are filled, e.g. the sparse, grazing-angle slopes of an oblique
+        view that :meth:`fill_gaps` cannot reach because they open to the background. Cosmetic; ``surface_xyz`` is
+        filled too.
+
+        Args:
+            width_px: Iterations of the closing (about half the widest gap closed, in pixels).
+
+        Returns:
+            int: Number of pixels filled.
+        """
+        from scipy import ndimage
+
+        empty = np.all(self.image == 255, axis=-1)
+        if self.surface_xyz is not None:
+            empty &= ~np.isfinite(self.surface_xyz[..., 0])
+        solid = ndimage.binary_fill_holes(ndimage.binary_closing(~empty, iterations=width_px))
+        todo = solid & empty
+        if todo.any():
+            _, (ri, ci) = ndimage.distance_transform_edt(empty, return_indices=True)
+            self.image[todo] = self.image[ri[todo], ci[todo]]
+            if self.surface_xyz is not None:
+                self.surface_xyz[todo] = self.surface_xyz[ri[todo], ci[todo]]
+        return int(todo.sum())
 
     def _gap_mask(
         self, max_px: Optional[int]

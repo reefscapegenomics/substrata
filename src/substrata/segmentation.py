@@ -1,12 +1,14 @@
 # Standard Library
 import os
+import warnings
 from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # Third-Party Libraries
 import numpy as np
+import pandas as pd
 import cv2
 from PIL import Image
 from tqdm import tqdm
@@ -385,6 +387,7 @@ class Segmentation:
     cell_size: Optional[float] = None
     _tree: Any = field(default=None, repr=False, compare=False)
     _codes: Any = field(default=None, repr=False, compare=False)
+    _xy_tree: Any = field(default=None, repr=False, compare=False)
 
     @property
     def n_queries(self) -> int:
@@ -648,12 +651,13 @@ class Segmentation:
             anns.reverse_transform(world_transform)
         return anns
 
-    def surface_grid(self, cell_size: Optional[float] = None):
-        """The query points of a top-down grid segmentation as a height grid.
+    def dem(self, cell_size: Optional[float] = None):
+        """The query points of a top-down grid segmentation as a digital elevation model (height grid).
 
         For ``segment --sampling xy_grid`` (one query point per ``cell_size`` XY
         cell, world frame, z up): each point is put in its cell
-        (``floor(xy / cell_size)``; the highest if a cell has several).
+        (``floor(xy / cell_size)``; the highest if a cell has several). The map's
+        counterpart of :func:`substrata.measurements.dem` for a point cloud.
 
         Args:
             cell_size: Grid cell (m); default :attr:`cell_size`, else
@@ -679,6 +683,101 @@ class Segmentation:
         z[~np.isfinite(z)] = np.nan
         return z, (iy, ix), (i0, j0), cs
 
+    def surface_grid(self, cell_size: Optional[float] = None):
+        """Old name of :meth:`dem`."""
+        return self.dem(cell_size)
+
+    def labels_at(self, xy: np.ndarray, max_dist: float = 0.15) -> np.ndarray:
+        """The class of the map at XY positions: the label of the nearest query point (in XY), or '' when none is
+        within *max_dist*, e.g. to colour the points of a cloud by the map.
+
+        Args:
+            xy: (N, 2) or (N, 3) positions in the map's frame (only x, y are used).
+            max_dist: Largest XY distance to a query point (m).
+
+        Returns:
+            (N,) labels (object array).
+        """
+        from scipy.spatial import cKDTree
+
+        if self._xy_tree is None:                                  # built once, kept
+            self._xy_tree = cKDTree(np.asarray(self.query_coords, dtype=float)[:, :2])
+        q = np.atleast_2d(np.asarray(xy, dtype=float))[:, :2]
+        d, i = self._xy_tree.query(q, distance_upper_bound=max_dist, workers=-1)
+        labels = np.asarray(self.query_labels, dtype=object)
+        return np.where(np.isfinite(d), labels[np.minimum(i, len(labels) - 1)], "")
+
+    def _top_of_cell(self, iy: np.ndarray, ix: np.ndarray, nx: int) -> np.ndarray:
+        """True for the query point that is the highest of its grid cell (one per cell; ties: the first)."""
+        flat = iy.astype(np.int64) * nx + ix
+        order = np.lexsort((-np.asarray(self.query_coords, dtype=float)[:, 2], flat))
+        top = np.zeros(len(flat), dtype=bool)
+        top[order[np.r_[True, flat[order][1:] != flat[order][:-1]]]] = True
+        return top
+
+    def query_patch(self, size_m: float = 2.0, cell_size: Optional[float] = None) -> np.ndarray:
+        """The square patch of the :meth:`dem` grid that each query point lies in.
+
+        Patches of ``size_m`` (rounded to whole cells) tile the grid from its corner, with the ids of
+        :meth:`patch_cover` and :func:`~substrata.measurements.patch_complexity`. Each cell counts once: a query
+        point that is not the highest of its cell, or lies outside the whole patches, gets -1. With it, per-cell
+        values (e.g. :meth:`query_tpi`) can be summed or averaged per patch (``groupby``).
+
+        Args:
+            size_m: Patch side (m).
+            cell_size: Grid cell (m); see :meth:`dem`.
+
+        Returns:
+            (Nq,) patch id (``iy * patches per row + ix``) or -1, aligned with :attr:`query_labels`.
+        """
+        z, (iy, ix), _, cs = self.dem(cell_size)
+        P = max(1, int(round(size_m / cs)))
+        npy, npx = z.shape[0] // P, z.shape[1] // P
+        py, px = iy // P, ix // P
+        pid = np.where((py < npy) & (px < npx), py * npx + px, -1)
+        pid[~self._top_of_cell(iy, ix, z.shape[1])] = -1
+        return pid
+
+    def patch_cover(self, size_m: float = 2.0, groups: Optional[Dict[str, str]] = None,
+                    cell_size: Optional[float] = None) -> pd.DataFrame:
+        """Cover of each class (or group of classes) in square patches of the map.
+
+        Patches as :meth:`query_patch` (each cell counted once, by its highest query point); the structure of the
+        same patches is :func:`~substrata.measurements.patch_complexity` on :meth:`dem`, with the same ids.
+
+        Args:
+            size_m: Patch side (m).
+            groups: Optional class -> group mapping; classes without a group still count as mapped cells.
+            cell_size: Grid cell (m); see :meth:`dem`.
+
+        Returns:
+            DataFrame indexed by ``patch`` with ``ix``, ``iy`` (patch column, row), ``x``, ``y`` (world XY of the
+            patch centre), ``depth`` (minus the mean height of its cells), ``mapped`` (share of its cells with a
+            query point), ``n_cells``, then one column per class or group: its share of the mapped cells. Only
+            patches with at least one mapped cell.
+        """
+        z, (iy, ix), (i0, j0), cs = self.dem(cell_size)
+        P = max(1, int(round(size_m / cs)))
+        npy, npx = z.shape[0] // P, z.shape[1] // P
+        pid = self.query_patch(size_m, cell_size)
+        keep = pid >= 0
+        labels = pd.Series(np.asarray(self.query_labels, dtype=object)[keep])
+        if groups is not None:
+            labels = labels.map(groups).fillna("")
+        counts = pd.crosstab(pid[keep], labels.to_numpy())
+        n_cells = counts.sum(axis=1)
+        cover = counts.drop(columns=[""], errors="ignore").div(n_cells, axis=0)
+        zb = z[:npy * P, :npx * P].reshape(npy, P, npx, P)
+        with np.errstate(all="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            depth = -np.nanmean(zb, axis=(1, 3)).ravel()
+        idx = counts.index.to_numpy()
+        out = pd.DataFrame({"ix": idx % npx, "iy": idx // npx,
+                            "x": (i0 + (idx % npx) * P + P / 2) * cs, "y": (j0 + (idx // npx) * P + P / 2) * cs,
+                            "depth": depth[idx], "mapped": n_cells.to_numpy() / P ** 2, "n_cells": n_cells.to_numpy()},
+                           index=pd.Index(idx, name="patch"))
+        return out.join(cover.rename_axis(index="patch", columns=None))
+
     def query_tpi(
         self,
         window_m: float = 0.55,
@@ -687,7 +786,7 @@ class Segmentation:
     ) -> np.ndarray:
         """Topographic position index of each query point of a top-down grid segmentation.
 
-        :func:`~substrata.measurements.tpi_grid` on :meth:`surface_grid`: each
+        :func:`~substrata.measurements.tpi_grid` on :meth:`dem`: each
         cell's height minus the mean height of the other cells in a square window
         of about ``window_m`` (rounded to an odd number of cells, at least 3),
         whatever their class. Summarised by ``query_labels`` it gives, per class,
@@ -698,7 +797,7 @@ class Segmentation:
 
         Args:
             window_m: Window side (m).
-            cell_size: Grid cell (m); see :meth:`surface_grid`.
+            cell_size: Grid cell (m); see :meth:`dem`.
             min_valid: Smallest share of filled cells in the window (else NaN).
 
         Returns:
@@ -706,10 +805,231 @@ class Segmentation:
         """
         from substrata import measurements
 
-        z, (iy, ix), _, cs = self.surface_grid(cell_size)
+        z, (iy, ix), _, cs = self.dem(cell_size)
         k = max(3, int(round(window_m / cs)))
         k += 1 - k % 2
         return measurements.tpi_grid(z, k, min_valid=min_valid)[iy, ix]
+
+    def query_tilt(
+        self,
+        indices: Sequence[int],
+        ply_filepath: str,
+        radius: float = 0.10,
+        world_transform: Optional[np.ndarray] = None,
+        progress: bool = True,
+        min_points: int = 10,
+    ) -> pd.DataFrame:
+        """Surface tilt at query points: the angle from horizontal of the plane fitted to the full-resolution points
+        within ``radius`` of each point.
+
+        The points come from a stratified PLY (:meth:`Annotations.load_stratified_neighborhoods`, each cluster read
+        once) and the plane from :func:`~substrata.measurements.get_plane_angles`. Its ``elevation`` runs 0-180
+        when the points carry normals (above 90: the surface faces down, e.g. the underside of an overhang); the
+        tilt is the plane's angle from horizontal regardless of which way it faces, ``min(e, 180 - e)``, 0-90.
+
+        Args:
+            indices: Query points to measure (e.g. a random sample of cells per class).
+            ply_filepath: The stratified full-resolution PLY (``substrata stratify``; ``init.ply_full_path``).
+            radius: Sphere radius (m, world frame).
+            world_transform: The 4x4 transform of the frame the query points are in (``pcd.world_transform``),
+                as for :meth:`to_annotations`.
+            progress: Show progress bars.
+            min_points: Fewest points in the sphere for a tilt (else NaN).
+
+        Returns:
+            DataFrame with ``index`` (the query index), ``tilt`` (degrees, 0-90; NaN for an unclassified point or
+            fewer than ``min_points`` points) and ``n_points`` (points in the sphere), in the order of ``indices``.
+        """
+        idx = np.asarray(indices, dtype=np.int64)
+        anns = self.to_annotations(world_transform=world_transform, indices=idx)
+        anns.load_stratified_neighborhoods(ply_filepath, radius=radius, progress=progress)
+        anns.measure_all("get_plane_angles", generate_image=False)
+        tilt, n_points = np.full(len(idx), np.nan), np.zeros(len(idx), dtype=np.int64)
+        for k, i in enumerate(idx):
+            ann = anns.data.get(f"seg_{i}")
+            if ann is None:
+                continue
+            el = ann.measurements.get("elevation")
+            n_points[k] = 0 if ann.simple_pcd is None else len(ann.simple_pcd.points)
+            if el is not None and n_points[k] >= min_points:
+                tilt[k] = min(float(el), 180.0 - float(el))
+        return pd.DataFrame({"index": idx, "tilt": tilt, "n_points": n_points})
+
+    def query_slope(
+        self,
+        points: Any,
+        indices: Optional[Sequence[int]] = None,
+        window_m: float = 8.0,
+        cell_m: float = 0.25,
+    ) -> np.ndarray:
+        """Slope of the ground at query points: the angle from horizontal (degrees) of the top surface of
+        ``points`` smoothed over ``window_m`` (:func:`~substrata.measurements.smoothed_surface_normals`).
+
+        Args:
+            points: World-frame points, z up, in metres (or a point cloud with ``points``), e.g. ``init.pcd``.
+            indices: Query points (default all).
+            window_m: Smoothing window (m); well above the size of corals and boulders, so it is the terrain.
+            cell_m: Elevation-model cell (m).
+
+        Returns:
+            (n,) slope in degrees (NaN outside the points' extent), in the order of ``indices``.
+        """
+        from substrata import measurements
+
+        xyz = np.asarray(self.query_coords, dtype=float)
+        if indices is not None:
+            xyz = xyz[np.asarray(indices, dtype=np.int64)]
+        nz = measurements.smoothed_surface_normals(points, xyz, window_m=window_m, cell_m=cell_m)[:, 2]
+        return np.degrees(np.arccos(np.clip(nz, -1.0, 1.0)))
+
+    def _depth_count_tables(
+        self, groups: Optional[Dict[str, str]], order: Optional[Sequence[str]], bin_m: float, block_m: float,
+    ):
+        """Cells per spatial block (``block_m`` squares in world XY) x depth bin (``bin_m``) x group: the counts
+        :meth:`cover_profile` and :meth:`depth_quantiles` (and their block bootstraps) are made from. Depth is minus
+        the world z (z up, 0 at the sea surface). Cells whose class has no group are left out.
+
+        Every group counts towards the totals; ``order`` only chooses which groups are reported (they come first,
+        in that order).
+
+        Returns:
+            ``(stack (blocks, bins, groups), first bin index, group names, number of groups to report)``.
+        """
+        xyz = np.asarray(self.query_coords, dtype=np.float64)
+        labels = pd.Series(np.asarray(self.query_labels, dtype=object))
+        g = labels.map(groups) if groups is not None else labels
+        present = sorted(g.dropna().unique())
+        report = list(order) if order is not None else present
+        names = report + [x for x in present if x not in report]
+        gi = pd.Categorical(g, categories=names).codes
+        keep = gi >= 0
+        xyz, gi = xyz[keep], gi[keep]
+        depth = -xyz[:, 2]
+        db = np.floor(depth / bin_m).astype(np.int64)
+        bx, by = np.floor(xyz[:, 0] / block_m).astype(np.int64), np.floor(xyz[:, 1] / block_m).astype(np.int64)
+        _, blk = np.unique(np.c_[bx, by], axis=0, return_inverse=True)
+        blk = blk.ravel()
+        d0, nb, ng, nblk = int(db.min()), int(db.max() - db.min() + 1), len(names), int(blk.max() + 1)
+        flat = (blk * nb + (db - d0)) * ng + gi
+        stack = np.bincount(flat, minlength=nblk * nb * ng).reshape(nblk, nb, ng).astype(float)
+        return stack, d0, names, len(report)
+
+    def cover_profile(
+        self,
+        groups: Optional[Dict[str, str]] = None,
+        order: Optional[Sequence[str]] = None,
+        window: float = 2.0,
+        step: float = 0.25,
+        bin_m: float = 0.25,
+        block: float = 5.0,
+        n_boot: int = 500,
+        ci: float = 90.0,
+        min_cells: int = 100,
+        seed: int = 0,
+    ) -> pd.DataFrame:
+        """Cover of each class (or group of classes) against depth, in sliding depth windows.
+
+        The cells are counted per depth bin (``bin_m``); each window of ``window`` m, moved in steps of ``step``,
+        gives each group's share of its classified cells (windows with fewer than ``min_cells`` cells are left
+        NaN). Confidence intervals come from a spatial block bootstrap: the ``block`` x ``block`` m squares of the
+        map (world XY) are resampled with replacement ``n_boot`` times, so neighbouring cells are not treated as
+        independent. Depth is minus the world z (z up, 0 at the sea surface), as ``substrata segment`` writes it.
+
+        Args:
+            groups: Class -> group (classes without one are left out); default the classes themselves.
+            order: Groups to report, in order (default all, sorted); the others still count towards the totals.
+            window: Window height (m).
+            step: Step between window centres (m).
+            bin_m: Depth bin the cells are counted in (m); window and step should be multiples of it.
+            block: Side of the bootstrap's spatial blocks (m).
+            n_boot: Bootstrap resamples.
+            ci: Confidence level (%) of the interval.
+            min_cells: Fewest cells for a window to get a value.
+            seed: Random seed of the bootstrap.
+
+        Returns:
+            One row per window centre: ``depth`` (m), ``n_cells``, and per group its cover (share, 0-1) and
+            ``<group>_lo`` / ``<group>_hi``.
+        """
+        stack, d0, names, n_report = self._depth_count_tables(groups, order, bin_m, block)
+        nb = stack.shape[1]
+        centres = np.arange(d0 * bin_m + window / 2, (d0 + nb) * bin_m - window / 2 + 1e-9, step)
+        lo = np.clip(np.floor((centres - window / 2) / bin_m + 1e-9).astype(int) - d0, 0, nb)
+        hi = np.clip(np.floor((centres + window / 2) / bin_m + 1e-9).astype(int) - d0, 0, nb)
+
+        def sliding(tab):
+            cs = np.vstack([np.zeros(tab.shape[1]), np.cumsum(tab, 0)])
+            sums = cs[hi] - cs[lo]
+            n = sums.sum(1, keepdims=True)
+            return np.where(n >= min_cells, sums / np.maximum(n, 1), np.nan), n.ravel()
+
+        cover, n = sliding(stack.sum(0))
+        rng = np.random.default_rng(seed)
+        nblk = len(stack)
+        boots = np.array([sliding(np.tensordot(np.bincount(rng.integers(0, nblk, nblk), minlength=nblk)
+                                               .astype(float), stack, 1))[0] for _ in range(n_boot)])
+        a = (100.0 - ci) / 2
+        with np.errstate(all="ignore"):
+            lo_ci, hi_ci = np.nanpercentile(boots, a, 0), np.nanpercentile(boots, 100 - a, 0)
+        out = pd.DataFrame({"depth": centres, "n_cells": n.astype(int)})
+        for k, g in enumerate(names[:n_report]):
+            out[g], out[f"{g}_lo"], out[f"{g}_hi"] = cover[:, k], lo_ci[:, k], hi_ci[:, k]
+        return out
+
+    def depth_quantiles(
+        self,
+        groups: Optional[Dict[str, str]] = None,
+        order: Optional[Sequence[str]] = None,
+        quantiles: Sequence[float] = (0.1, 0.5, 0.9),
+        band: float = 0.5,
+        bin_m: float = 0.25,
+        block: float = 5.0,
+        n_boot: int = 200,
+        ci: float = 90.0,
+        seed: int = 0,
+    ) -> pd.DataFrame:
+        """The depths above which given shares (``quantiles``) of each group's cover lie.
+
+        The map is cut into depth bands of ``band`` m; in each band a group's cover is its share of the band's
+        cells. The quantiles are taken of these covers along depth, so each band counts by its cover, not by how
+        many cells it has: a wide stretch of the plot at one depth does not pull a group's quantiles towards it.
+        Within a band the cover is taken as spread evenly (linear interpolation between band edges). Cells beyond
+        the last whole band are left out. Confidence intervals from a spatial block bootstrap, as
+        :meth:`cover_profile`.
+
+        Returns:
+            One row per group: for each quantile q, ``d<100q>`` (m) and ``d<100q>_lo`` / ``_hi``.
+        """
+        stack, d0, names, n_report = self._depth_count_tables(groups, order, bin_m, block)
+        k = int(round(band / bin_m))
+
+        def quant(tab):
+            m = len(tab) // k * k
+            t = tab[:m].reshape(-1, k, tab.shape[1]).sum(1)
+            share = t / np.maximum(t.sum(1, keepdims=True), 1)
+            edges = d0 * bin_m + band * np.arange(len(t) + 1)        # top of the first band, then each band's base
+            res = np.full((len(names), len(quantiles)), np.nan)
+            for j in range(len(names)):
+                c = np.r_[0.0, np.cumsum(share[:, j])]                # cover above each edge (linear within a band)
+                if c[-1] > 0:
+                    res[j] = [np.interp(q, c / c[-1], edges) for q in quantiles]
+            return res
+
+        est = quant(stack.sum(0))
+        rng = np.random.default_rng(seed)
+        nblk = len(stack)
+        boots = np.array([quant(np.tensordot(np.bincount(rng.integers(0, nblk, nblk), minlength=nblk)
+                                             .astype(float), stack, 1)) for _ in range(n_boot)])
+        a = (100.0 - ci) / 2
+        rows = []
+        for j, g in enumerate(names[:n_report]):
+            r = {"group": g}
+            for i, q in enumerate(quantiles):
+                name = f"d{round(100 * q)}"
+                r[name] = est[j, i]
+                r[f"{name}_lo"], r[f"{name}_hi"] = np.nanpercentile(boots[:, j, i], [a, 100 - a])
+            rows.append(r)
+        return pd.DataFrame(rows)
 
     def to_patch_annotations(
         self,

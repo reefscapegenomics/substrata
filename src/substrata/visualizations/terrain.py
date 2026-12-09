@@ -1146,7 +1146,8 @@ def visualize_vector_dispersion(
 
 
 def plane_angle_examples(anns, n=4, ids=None, seed=0, path=None, max_points=60000, colony_color="#2a78d6",
-                         color_by="rgb", context_ply=None, context_rounds=None):
+                         color_by="rgb", context_ply=None, context_rounds=None, plan="ortho", view_m=None,
+                         plan_res=0.002, cell_size=None, titles=True):
     """Sanity check of plane angles: a few annotations, each as a plan view and a side view.
 
     For annotations measured with ``get_plane_angles`` (``measurements
@@ -1188,6 +1189,18 @@ def plane_angle_examples(anns, n=4, ids=None, seed=0, path=None, max_points=6000
             resolution unless ``context_rounds``) in its own colours, not only the
             sampled points, so the colony and its cells can be compared.
         context_rounds: Detail level of the context (``None``: all rounds).
+        plan: How the context is drawn in the plan view: ``"ortho"`` (default), an image of the context's top
+            surface (:class:`~substrata.ortho.OrthoMap`, brightest point per pixel of ``plan_res``, small gaps
+            filled), or ``"points"``, every point as a dot. Without ``context_ply`` the sampled points are drawn.
+        view_m: Side of the plan and side views (m); default 2.7 x the sampling radius.
+        plan_res: Pixel size of the ``"ortho"`` plan view (m); about the cloud's point spacing.
+        cell_size: If given, the map cell (a ``cell_size`` square of the world grid) that contains each
+            annotation's ``coords`` is outlined, e.g. for annotations made from a top-down grid segmentation
+            (:meth:`~substrata.segmentation.Segmentation.to_annotations`).
+        titles: Label and angles above each column (False: none, e.g. for a figure with panel letters).
+
+    Without colony cells (e.g. one annotation per map cell) the side view shows the points in their own
+    colours, and the legend lists only what is drawn.
 
     Returns:
         The matplotlib figure.
@@ -1210,6 +1223,7 @@ def plane_angle_examples(anns, n=4, ids=None, seed=0, path=None, max_points=6000
         sp_ctx = stratified.StratifiedPly(context_ply)
         T_ctx = np.asarray(anns.world_transform if anns.world_transform is not None else np.eye(4), float)
         s_ctx = float(abs(np.linalg.det(T_ctx[:3, :3])) ** (1.0 / 3.0)) or 1.0
+    any_cells = False
     for j, ann in enumerate(pick):
         q = np.asarray(ann.coords, dtype=float)
         X = np.asarray(ann.simple_pcd.points, dtype=float)
@@ -1232,7 +1246,7 @@ def plane_angle_examples(anns, n=4, ids=None, seed=0, path=None, max_points=6000
         rad = ann.radius if (ann.radius and not patch_fp) else float(np.max(np.linalg.norm(X[:, :2] - q[:2], axis=1)))
         if patch_fp and cells is not None and len(cells):
             rad = float(np.max(np.linalg.norm(np.asarray(cells, float)[:, :2] - q[:2], axis=1))) + cs
-        lim = 1.35 * rad
+        lim = view_m / 2 if view_m else 1.35 * rad
         top = axs[0, j]
         rgb = getattr(ann.simple_pcd, "colors", None)
         use_rgb = color_by == "rgb" and rgb is not None and len(rgb) == len(X)
@@ -1242,12 +1256,21 @@ def plane_angle_examples(anns, n=4, ids=None, seed=0, path=None, max_points=6000
             P = stratified.ply_xyz(rec).astype(float) @ T_ctx[:3, :3].T + T_ctx[:3, 3]
             keep = (np.abs(P[:, 0] - q[0]) <= lim) & (np.abs(P[:, 1] - q[1]) <= lim)
             P, C_ = P[keep], stratified.ply_rgb(rec)[keep].astype(float) / 255
-            if len(P) > 4 * max_points:
-                kk = rng.choice(len(P), 4 * max_points, replace=False); P, C_ = P[kk], C_[kk]
             lo_, hi_ = np.percentile(C_, 1, axis=0), np.percentile(C_, 99, axis=0)
             C_ = np.clip((C_ - lo_) / np.maximum(hi_ - lo_, 1e-6), 0, 1)
-            o_ = np.argsort(P[:, 2])                                     # top surface drawn last
-            top.scatter(P[o_, 0] - q[0], P[o_, 1] - q[1], s=0.3, c=C_[o_], lw=0, zorder=2, rasterized=True)
+            if plan == "ortho":                                          # an image of the top surface
+                from types import SimpleNamespace
+
+                from substrata.ortho import OrthoMap
+                om = OrthoMap(SimpleNamespace(points=P, colors=C_), units="m", pixel_width=max(2, int(round(2 * lim / plan_res))),
+                              color_mode="brightest", mask_bbox=([q[0] - lim, q[1] - lim], [q[0] + lim, q[1] + lim]))
+                om.fill_small_gaps(max_gap_px=50)
+                top.imshow(om.image, extent=(-lim, lim, -lim, lim), origin="upper", zorder=1, interpolation="none")
+            else:
+                if len(P) > 4 * max_points:
+                    kk = rng.choice(len(P), 4 * max_points, replace=False); P, C_ = P[kk], C_[kk]
+                o_ = np.argsort(P[:, 2])                                 # top surface drawn last
+                top.scatter(P[o_, 0] - q[0], P[o_, 1] - q[1], s=0.3, c=C_[o_], lw=0, zorder=2, rasterized=True)
         elif use_rgb:
             cs_ = np.asarray(rgb, float)[k]
             lo_, hi_ = np.percentile(cs_, 1, axis=0), np.percentile(cs_, 99, axis=0)
@@ -1283,6 +1306,11 @@ def plane_angle_examples(anns, n=4, ids=None, seed=0, path=None, max_points=6000
             top.scatter(Xs[ons, 0] - q[0], Xs[ons, 1] - q[1], s=0.8, color=colony_color, lw=0, zorder=3)
         if not patch_fp:
             top.add_patch(mpatches.Circle((0, 0), rad, fill=False, ec="#c00", lw=0.8, zorder=4))
+        if cell_size:                                                    # the map cell (world grid) holding coords
+            c0 = np.floor(q[:2] / cell_size) * cell_size - q[:2]
+            top.add_patch(mpatches.Rectangle(tuple(c0), cell_size, cell_size, fill=False, ec="white", lw=1.6, zorder=4))
+            top.add_patch(mpatches.Rectangle(tuple(c0), cell_size, cell_size, fill=False, ec="#c00", lw=0.8, zorder=4.1))
+        any_cells = any_cells or (cells is not None and len(cells) > 0)
         top.plot(0, 0, "+", color="#c00", ms=6, zorder=5)
         top.plot([-lim * 0.9, -lim * 0.9 + 0.1], [-lim * 0.9] * 2, color="#1f1f1e", lw=1.5)
         top.text(-lim * 0.9 + 0.05, -lim * 0.86, "10 cm", fontsize=5, ha="center", va="bottom")
@@ -1293,12 +1321,19 @@ def plane_angle_examples(anns, n=4, ids=None, seed=0, path=None, max_points=6000
             title += f"\nelev {el:.0f}°" + (f", rel {er:.0f}°" if er is not None else "")
         if cells is not None:
             title += f"\ncolony {100 * share:.0f}% of points"
-        top.set_title(title, fontsize=6.5)
+        if titles:
+            top.set_title(title, fontsize=6.5)
         h = nrm[:2] / max(np.linalg.norm(nrm[:2]), 1e-9)          # the plane's dip direction (horizontal)
         side = axs[1, j]
         us = (Xs[:, :2] - q[:2]) @ h
-        side.scatter(us[~ons], Xs[~ons, 2] - q[2], s=0.4, color="#6f6f6f", lw=0, zorder=2)
-        side.scatter(us[ons], Xs[ons, 2] - q[2], s=0.4, color=colony_color, lw=0, zorder=3)
+        if use_rgb and not (cells is not None and len(cells)):        # no colony: the points in their own colours
+            cs_side = np.asarray(rgb, float)[k]
+            lo_, hi_ = np.percentile(cs_side, 1, axis=0), np.percentile(cs_side, 99, axis=0)
+            side.scatter(us, Xs[:, 2] - q[2], s=0.6, c=np.clip((cs_side - lo_) / np.maximum(hi_ - lo_, 1e-6), 0, 1),
+                         lw=0, zorder=2)
+        else:
+            side.scatter(us[~ons], Xs[~ons, 2] - q[2], s=0.4, color="#6f6f6f", lw=0, zorder=2)
+            side.scatter(us[ons], Xs[ons, 2] - q[2], s=0.4, color=colony_color, lw=0, zorder=3)
         u = np.linspace(-lim, lim, 2)
         p0 = q - (nrm @ q + d / np.linalg.norm([a, b, c])) * nrm   # the plane's point nearest q
         z_plane = (p0[2] - q[2]) - ((q[:2] - p0[:2]) @ nrm[:2] + u * (nrm[:2] @ h)) / nrm[2]
@@ -1312,15 +1347,20 @@ def plane_angle_examples(anns, n=4, ids=None, seed=0, path=None, max_points=6000
         side.legend(fontsize=5, loc="lower left", frameon=False)
     axs[0, 0].set_ylabel("plan view", fontsize=7)
     axs[1, 0].set_ylabel("side view (along dip)", fontsize=7)
-    handles = [plt.Line2D([], [], marker="o", ls="", color=colony_color, ms=3),
-               plt.Line2D([], [], marker="o", ls="", color="#6f6f6f", ms=3),
-               plt.Line2D([], [], marker="s", ls="", color=colony_color, alpha=0.4, ms=5),
-               plt.Line2D([], [], color="#c00", lw=0.8)]
-    if color_by == "rgb":
-        handles[2] = plt.Rectangle((0, 0), 1, 1, fc=colony_color, alpha=0.3, ec=colony_color)
-    fig.legend(handles, ["points on the colony (side view)", "other points in the sphere",
-                         "colony's 5 cm cells (segmentation patch)", "sampling sphere (same area as the patch)"],
-               loc="lower center", ncol=4, fontsize=6, frameon=False)
+    handles, names = [], []                                              # only what is drawn
+    if any_cells:
+        handles += [plt.Line2D([], [], marker="o", ls="", color=colony_color, ms=3),
+                    plt.Line2D([], [], marker="o", ls="", color="#6f6f6f", ms=3),
+                    plt.Rectangle((0, 0), 1, 1, fc=colony_color, alpha=0.3, ec=colony_color) if color_by == "rgb"
+                    else plt.Line2D([], [], marker="s", ls="", color=colony_color, alpha=0.4, ms=5)]
+        names += ["points on the colony (side view)", "other points in the sphere",
+                  "colony's 5 cm cells (segmentation patch)"]
+    handles.append(plt.Line2D([], [], color="#c00", lw=0.8))
+    names.append("sampling sphere (same area as the patch)" if any_cells else f"sampling sphere ({100 * rad:.0f} cm radius)")
+    if cell_size:
+        handles.append(plt.Rectangle((0, 0), 1, 1, fill=False, ec="#c00", lw=0.8))
+        names.append(f"map cell ({100 * cell_size:g} cm)")
+    fig.legend(handles, names, loc="lower center", ncol=len(handles), fontsize=6, frameon=False)
     fig.tight_layout(rect=(0, 0.04, 1, 1))
     if path:
         fig.savefig(path, dpi=200)

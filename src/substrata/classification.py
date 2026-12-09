@@ -1315,6 +1315,7 @@ def collate_training_annotations(
     min_conf: Optional[float] = None, conf_strict: bool = False,
     curation: Any = None, curation_stats: Optional[Counter] = None,
     skipped: Optional[Counter] = None, split_by: str = settings.TRAIN_SPLIT_BY,
+    test_files: Optional[List[str]] = None,
 ) -> Tuple[int, int, int]:
     """Write a consolidated training annotations CSV.
 
@@ -1354,10 +1355,16 @@ def collate_training_annotations(
             points of one photo never sit on both sides), ``"plot"`` (all
             points of an annotation file's plot) or ``"point"`` (each point on
             its own: the behaviour before 2026-11, to reproduce older runs).
+        test_files: Annotation CSVs (among ``csv_files``) whose points form the
+            test split; the others are all training points. The CSV then gets
+            the ``settings.TRAIN_SPLIT_COLUMN`` column, which fixes each point's
+            split (an external test set, e.g. another site). None: the usual
+            split by ``split_key``.
 
     Returns:
         Tuple ``(n_written, n_dropped_missing_cam, n_dropped_low_conf)``.
     """
+    test_set = {os.path.abspath(p) for p in (test_files or [])}
     if split_by not in settings.TRAIN_SPLIT_BY_CHOICES:
         raise ValueError(f"split_by must be one of "
                          f"{settings.TRAIN_SPLIT_BY_CHOICES}, not {split_by!r}")
@@ -1407,6 +1414,7 @@ def collate_training_annotations(
                 if set_domain and not (row.get("domain") or "").strip():
                     row["domain"] = set_domain
                 row["_model_name"] = model_name
+                row["_split_name"] = ("test" if os.path.abspath(path) in test_set else "train") if test_set else ""
                 rows.append(row)
         # Resolve this file's directories (per-model convention fallback).
         file_map = resolve_cam_dirs(file_dirs, model_path, model_name, prompt)
@@ -1417,7 +1425,7 @@ def collate_training_annotations(
     n_dropped = 0
     with _atomic_write(output_path, "w", newline="") as out:
         writer = csv.writer(out)
-        writer.writerow(settings.TRAIN_ANN_COLUMNS)
+        writer.writerow(list(settings.TRAIN_ANN_COLUMNS) + ([settings.TRAIN_SPLIT_COLUMN] if test_set else []))
         for row in kept:
             cam_fp = (row.get("cam_filepath") or "").strip()
             cam_x = (row.get("cam_x") or "").strip()
@@ -1450,7 +1458,7 @@ def collate_training_annotations(
                 row_split_key(row, split_by, new_fp),
                 row.get("cam_gsd_mm", ""),
                 row.get("domain", ""),
-            ])
+            ] + ([row["_split_name"]] if test_set else []))
             n_written += 1
     return n_written, n_dropped, n_dropped_conf
 

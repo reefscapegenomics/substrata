@@ -50,69 +50,9 @@ COLUMNS = ("id", "label", "pred_label", "pred_conf", "pred_n", "pred_agree", "pr
            "view_filepath", "view_x", "view_y", "camera_group", "view_mode", "pred_model")
 
 
-def camera_groups(cams) -> Dict[str, Dict[str, Any]]:
-    """The camera groups a run can use: ``{name: {"kind", "n", "enabled"}}``, camera types first (most cameras
-    first), then the cameras' ``group`` names, then ``enabled`` and ``all``."""
-    from .cameras import assign_camera_types
-
-    cl = list(cams.data.values()) if hasattr(cams, "data") else list(cams)
-    out: Dict[str, Dict[str, Any]] = {}
-    on = lambda c: getattr(c, "enabled", True) is not False  # noqa: E731
-    for t in assign_camera_types(cl):
-        m = [c for c in cl if getattr(c, "camera_type", None) == t]
-        out[t] = dict(kind="type", n=len(m), enabled=sum(map(on, m)))
-    groups = sorted({str(getattr(c, "group", "") or "") for c in cl} - {""})
-    folders = sorted({g.split("_", 1)[0] for g in groups if "_" in g} - set(groups))
-    for g in folders + groups:  # (a photo folder of several file-name groups, e.g. "auv" of "auv_PR")
-        if g in out:
-            continue
-        m = _in_group(cl, g)
-        out[g] = dict(kind="group", n=len(m), enabled=sum(map(on, m)))
-    out["enabled"] = dict(kind="enabled", n=sum(map(on, cl)), enabled=sum(map(on, cl)))
-    out["all"] = dict(kind="all", n=len(cl), enabled=sum(map(on, cl)))
-    return out
-
-
-def _in_group(cl: List[Any], name: str) -> List[Any]:
-    """The cameras whose ``group`` is ``name``, or a group of photo folder ``name`` (``name_<prefix>``)."""
-    def hit(c):
-        g = getattr(c, "group", None) or ""
-        return g == name or g.startswith(name + "_")
-    return [c for c in cl if hit(c)]
-
-
-def resolve_camera_group(cams, spec: str) -> Tuple[str, str, List[Any]]:
-    """The cameras of camera group ``spec``: ``(name, kind, cameras)``.
-
-    ``spec``: a camera type (``"2848x2816 f3153"``), a camera ``group`` (``"auv_PR"``; or a photo folder's groups,
-    ``"auv"`` for ``auv_PR`` and ``auv_X``), ``"enabled"`` (the enabled cameras, as ``substrata segment`` uses them), ``"all"``, or a camera system: a sensor resolution as the types
-    name it (``"2848x2816"``: every type of that resolution, whatever its focal length; substrata-explore chooses
-    cameras so across plots); ``"type:…"`` / ``"group:…"`` / ``"system:…"`` say which when a name is several.
-    Raises ``ValueError`` (listing the groups) for an unknown one."""
-    from .cameras import assign_camera_types
-
-    cl = list(cams.data.values()) if hasattr(cams, "data") else list(cams)
-    assign_camera_types(cl)
-    spec = (spec or "").strip()
-    kind, _, name = spec.partition(":") if spec.split(":", 1)[0] in ("type", "group", "system") else ("", "", spec)
-    if kind == "system" or (not kind and re.fullmatch(r"\d+x\d+", name)):
-        m = [c for c in cl if (getattr(c, "camera_type", None) or "").split(" ")[0] == name]
-        if m:
-            return name, "system", m
-    if not kind and name in ("enabled", "all"):
-        m = cl if name == "all" else [c for c in cl if getattr(c, "enabled", True) is not False]
-        return name, name, m
-    if kind in ("", "type"):
-        m = [c for c in cl if getattr(c, "camera_type", None) == name]
-        if m:
-            return name, "type", m
-    if kind in ("", "group"):
-        m = _in_group(cl, name)
-        if m:
-            return name, "group", m
-    known = ", ".join(f"{k!r} ({v['kind']}, {v['n']} cameras, {v['enabled']} enabled)"
-                      for k, v in camera_groups(cl).items())
-    raise ValueError(f"No camera group {spec!r}. Camera groups: {known}")
+# (camera_groups, resolve_camera_group and _in_group moved to substrata.cameras on 3 December 2026; kept here
+# under the same names)
+from .cameras import _in_group, camera_groups, resolve_camera_group  # noqa: E402,F401
 
 
 def _points(anns, ids: Optional[Iterable[str]] = None) -> List[Any]:

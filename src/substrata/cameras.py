@@ -412,6 +412,108 @@ def _stack_for(cams: list, use_orig_coords: bool = True, owner=None):
     return st
 
 
+
+def camera_groups(cams) -> Dict[str, Dict[str, Any]]:
+    """The camera groups a run can use: ``{name: {"kind", "n", "enabled"}}``, camera types first (most cameras
+    first), then the cameras' ``group`` names, then ``enabled`` and ``all``."""
+    cl = list(cams.data.values()) if hasattr(cams, "data") else list(cams)
+    out: Dict[str, Dict[str, Any]] = {}
+    on = lambda c: getattr(c, "enabled", True) is not False  # noqa: E731
+    for t in assign_camera_types(cl):
+        m = [c for c in cl if getattr(c, "camera_type", None) == t]
+        out[t] = dict(kind="type", n=len(m), enabled=sum(map(on, m)))
+    groups = sorted({str(getattr(c, "group", "") or "") for c in cl} - {""})
+    folders = sorted({g.split("_", 1)[0] for g in groups if "_" in g} - set(groups))
+    for g in folders + groups:  # (a photo folder of several file-name groups, e.g. "auv" of "auv_PR")
+        if g in out:
+            continue
+        m = _in_group(cl, g)
+        out[g] = dict(kind="group", n=len(m), enabled=sum(map(on, m)))
+    out["enabled"] = dict(kind="enabled", n=sum(map(on, cl)), enabled=sum(map(on, cl)))
+    out["all"] = dict(kind="all", n=len(cl), enabled=sum(map(on, cl)))
+    return out
+
+
+def _in_group(cl: List[Any], name: str) -> List[Any]:
+    """The cameras whose ``group`` is ``name``, or a group of photo folder ``name`` (``name_<prefix>``)."""
+    def hit(c):
+        g = getattr(c, "group", None) or ""
+        return g == name or g.startswith(name + "_")
+    return [c for c in cl if hit(c)]
+
+
+def resolve_camera_group(cams, spec: str) -> Tuple[str, str, List[Any]]:
+    """The cameras of camera group ``spec``: ``(name, kind, cameras)``.
+
+    ``spec``: a camera type (``"2848x2816 f3153"``), a camera ``group`` (``"auv_PR"``; or a photo folder's groups,
+    ``"auv"`` for ``auv_PR`` and ``auv_X``), ``"enabled"`` (the enabled cameras, as ``substrata segment`` uses them), ``"all"``, or a camera system: a sensor resolution as the types
+    name it (``"2848x2816"``: every type of that resolution, whatever its focal length; substrata-explore chooses
+    cameras so across plots); ``"type:…"`` / ``"group:…"`` / ``"system:…"`` say which when a name is several.
+    Raises ``ValueError`` (listing the groups) for an unknown one."""
+    cl = list(cams.data.values()) if hasattr(cams, "data") else list(cams)
+    assign_camera_types(cl)
+    spec = (spec or "").strip()
+    kind, _, name = spec.partition(":") if spec.split(":", 1)[0] in ("type", "group", "system") else ("", "", spec)
+    if kind == "system" or (not kind and re.fullmatch(r"\d+x\d+", name)):
+        m = [c for c in cl if (getattr(c, "camera_type", None) or "").split(" ")[0] == name]
+        if m:
+            return name, "system", m
+    if not kind and name in ("enabled", "all"):
+        m = cl if name == "all" else [c for c in cl if getattr(c, "enabled", True) is not False]
+        return name, name, m
+    if kind in ("", "type"):
+        m = [c for c in cl if getattr(c, "camera_type", None) == name]
+        if m:
+            return name, "type", m
+    if kind in ("", "group"):
+        m = _in_group(cl, name)
+        if m:
+            return name, "group", m
+    known = ", ".join(f"{k!r} ({v['kind']}, {v['n']} cameras, {v['enabled']} enabled)"
+                      for k, v in camera_groups(cl).items())
+    raise ValueError(f"No camera group {spec!r}. Camera groups: {known}")
+
+
+def world_distance(cam, coords, use_orig_coords: bool = True) -> float:
+    """Distance from ``cam``'s centre to the point ``coords`` in world units (metres for a scaled model).
+
+    ``coords`` is in the frame of ``use_orig_coords`` (as for :meth:`Camera.project_points`). In the original
+    frame the distance is scaled by the camera's world transform (``camera_transform`` relative to
+    ``orig_camera_transform``), so the result does not depend on the frame the caller works in.
+    """
+    p = np.asarray(coords, float)
+    if not use_orig_coords:
+        return float(np.linalg.norm(np.asarray(cam.coords, float) - p))
+    orig = np.asarray(cam.orig_camera_transform, float).reshape(4, 4)
+    world = getattr(cam, "camera_transform", None)                     # none: no world frame, no scaling
+    scale = 1.0 if world is None else \
+        abs(np.linalg.det((np.asarray(world, float).reshape(4, 4) @ np.linalg.inv(orig))[:3, :3])) ** (1.0 / 3.0)
+    return float(scale * np.linalg.norm(orig[:3, 3] - p))
+
+
+def cameras_in_group(cams, spec: str) -> Tuple[str, str, List[Any]]:
+    """:func:`resolve_camera_group`, remembered on the cameras' :class:`Cameras` (as :func:`_stack_for` keeps
+    projection stacks), so asking per annotation (:meth:`Annotation.get_image_matches` with ``camera_group``)
+    does not re-assign camera types over tens of thousands of cameras each time. Group membership is taken as
+    fixed for a given list of cameras; ``enabled`` is not cached (it is read afresh where it matters)."""
+    owner = cams if isinstance(cams, Cameras) else None
+    cl = list(cams.data.values()) if hasattr(cams, "data") else list(cams)
+    if not cl:
+        return resolve_camera_group(cl, spec)
+    owner = owner if owner is not None else getattr(cl[0], "parent", None)
+    if not isinstance(owner, Cameras):
+        return resolve_camera_group(cl, spec)
+    n = len(cl)
+    key = (str(spec), n, tuple(id(c) for c in cl[:: max(1, n // 64)]), id(cl[-1]))
+    store = owner.__dict__.setdefault("_group_lists", {})
+    got = store.get(key)
+    if got is not None and len(got[0]) == n and all(map(operator.is_, got[0], cl)):
+        return got[1]
+    res = resolve_camera_group(cl, spec)
+    if spec not in ("enabled",):  # (the enabled cameras can change; the others are fixed)
+        store[key] = (cl, res)
+    return res
+
 def pixel_hits(cams, coords, use_orig_coords: bool = True, enabled_only: bool = True) -> list:
     """The cameras that see 3-D point ``coords`` in their image.
 
@@ -3587,6 +3689,7 @@ class ImageMatch:
         self.y = y
         self.depth = depth
         self.relevance = relevance
+        self.distance = None  # camera centre to the point, world units (Annotation.get_image_matches sets it)
         self.pixel_scale = None
         self.pixel_scales = None
         self.masks = None

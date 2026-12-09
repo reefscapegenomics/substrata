@@ -4,6 +4,7 @@ from typing import Tuple
 import numpy as np
 import numpy.typing as npt
 
+from substrata import settings
 from substrata.frames import uniform_scale as _uniform_scale
 
 FloatArray = npt.NDArray[np.float64]
@@ -737,3 +738,23 @@ def chunk_transform_to_enu(
     lat, lon, _ = ecef_to_geodetic(ref_ecef)
     enu = ecef_to_enu_transform(lat, lon, 0.0)
     return enu @ chunk, scale, (lat, lon)
+
+
+def surface_z(z: npt.ArrayLike, surface: str = "median") -> float:
+    """The height an intercept takes from the heights ``z`` of its candidate points.
+
+    Args:
+        z: Heights of the cloud points within the search radius (at least one).
+        surface: ``"median"``: their median. ``"top"``: the surface seen from straight above, the
+            ``settings.TOP_SURFACE_RANK``-th highest (the lowest when there are fewer), so a single stray point
+            above the surface does not decide it.
+    """
+    z = np.asarray(z, dtype=float)
+    if not len(z):
+        raise ValueError("no heights")
+    if surface == "median":
+        return float(np.median(z))
+    if surface != "top":
+        raise ValueError(f"surface must be 'median' or 'top', not {surface!r}")
+    k = min(settings.TOP_SURFACE_RANK, len(z))
+    return float(np.partition(z, len(z) - k)[len(z) - k])

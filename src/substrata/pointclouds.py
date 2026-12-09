@@ -946,6 +946,9 @@ class PointCloud:
         always_return: bool = False,
         store_neighboring_coords: bool = False,
         id_prefix: str | None = None,
+        surface: str = "median",
+        z_ranges: Optional[np.ndarray] = None,
+        progress: bool = True,
     ) -> "Annotations":
         """Find intercept points for a list of XY coordinates by searching within a specified radius.
 
@@ -955,15 +958,19 @@ class PointCloud:
             always_return: Whether to always return a result, extrapolating if necessary.
             store_neighboring_coords: Whether to store neighboring coordinates for visualization.
             id_prefix: Optional ID prefix to prepend to each annotation's ID.
+            surface: ``"median"`` (default) or ``"top"``; see :meth:`get_z_intercept`.
+            z_ranges: Optional ``(N, 2)`` lower and upper z per point; see :meth:`get_z_intercept`.
+            progress: Show a progress bar.
 
         Returns:
             Annotations object containing the found intercept points.
         """
         # Iterate through all XY points and find the corresponding 3D intercept points
         intercept_points = annotations.Annotations()
-        for idx, xy_point in enumerate(tqdm(xy_coords)):
+        for idx, xy_point in enumerate(tqdm(xy_coords, disable=not progress)):
             intercept_point = self.get_z_intercept(
-                xy_point, search_radius, always_return, store_neighboring_coords
+                xy_point, search_radius, always_return, store_neighboring_coords,
+                surface=surface, z_range=None if z_ranges is None else z_ranges[idx],
             )
             if intercept_point is not None:
                 if id_prefix is not None:
@@ -1117,26 +1124,41 @@ class PointCloud:
         search_radius: float,
         always_return: bool = False,
         store_neighboring_coords: bool = False,
+        surface: str = "median",
+        z_range: Optional[Tuple[float, float]] = None,
     ) -> "InterceptAnnotation | None":
         """Find intercepting point in a PointCloud.
 
         The method finds all points within the search radius (using only XY information),
-        computes the median Z value of those points, and uses a 3D nearest neighbor search
+        takes their height (``surface``), and uses a 3D nearest neighbor search
         (restricted to the candidate set) to find the closest point to the computed intercept.
+
+        Heights are along this cloud's z axis: the world vertical for a cloud in its world frame, the slope
+        normal after an along-slope transform (``substrata intercepts --slope``).
 
         If always_return is True, the function will always return a coordinate. It does
         this by increasing the search radius until a point(s) are found, and then
-        returning the coordinate (xy_point[0], xy_point[1], median_z).
+        returning the coordinate (xy_point[0], xy_point[1], z of ``surface``).
 
         Args:
             xy_coord: XY coordinates to find intercept for.
             search_radius: Search radius for finding intercept points.
             always_return: Whether to always return a result, extrapolating if necessary.
             store_neighboring_coords: Whether to store neighboring coordinates for visualization.
+            surface: Which height of the candidates: ``"median"`` (default; under an overhang this can fall on
+                the surface below it) or ``"top"``, the surface seen from straight above: the
+                ``settings.TOP_SURFACE_RANK``-th highest candidate (the lowest when there are fewer), so a
+                single stray point does not decide it.
+            z_range: Optional ``(low, high)``: only candidates with z in this range count (e.g. to ask what lies
+                above a point; see :meth:`Annotations.get_visibility_from_above`).
 
         Returns:
             InterceptAnnotation object if found, None otherwise.
         """
+        if surface not in ("median", "top"):
+            raise ValueError(f"surface must be 'median' or 'top', not {surface!r}")
+        if z_range is not None and always_return:
+            raise ValueError("z_range cannot be combined with always_return (the search could widen forever)")
         if len(self.points) == 0:
             return None  # nothing to find (always_return would never stop)
         if not search_radius > 0:
@@ -1154,6 +1176,11 @@ class PointCloud:
             [k, idx, _] = self.o3d_pcd_tree_xy.search_radius_vector_3d(
                 query_xy, used_search_radius
             )
+            if k and z_range is not None:
+                idx = np.asarray(idx)
+                z = self.points[idx, 2]
+                idx = idx[(z >= z_range[0]) & (z <= z_range[1])]
+                k = len(idx)
             if k == 0:
                 if always_return:
                     # Increase the search radius and try again.
@@ -1166,9 +1193,9 @@ class PointCloud:
         # Retrieve candidate points (using original 3D data).
         candidates = self.points[idx]
 
-        # Compute the median z value.
-        median_z = np.median(candidates[:, 2])
-        estimated_intercept = np.array([xy_coord[0], xy_coord[1], median_z])
+        # The height of the intercept: the median of the candidates, or the top surface.
+        surface_z = geom.surface_z(candidates[:, 2], surface)
+        estimated_intercept = np.array([xy_coord[0], xy_coord[1], surface_z])
 
         # Store neighboring coordinates if requested (for visualization).
         if store_neighboring_coords:
