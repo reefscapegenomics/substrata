@@ -323,21 +323,25 @@ class TestFiguresShowGivenValues(unittest.TestCase):
         self.assertIn("fraction=0.123", text)
         self.assertIn("n_target=7", text)
 
-    def test_color_summary_shows_fit_residuals(self):
-        from substrata import color_calibration as cc
+    def test_color_summary_shows_the_fit(self):
+        import pandas as pd
 
-        rng = np.random.default_rng(6)
-        ref = rng.uniform(20, 230, (24, 3))
-        meas = ref * 0.8 + 10 + rng.normal(0, 3, (24, 3))
-        corr = {"matrix": np.eye(3) * 1.25, "offset": np.full(3, -12.5)}
-        res = cc.correction_residuals(meas, ref, corr)
-        fig = viz.plot_color_correction_summary(
-            meas, ref, corr, [str(i) for i in range(24)], residuals=res)
+        from substrata import settings as st
+
+        patches = st.COLORCHECKER_CLASSIC_PATCHES
+        table = pd.DataFrame([dict(card=0, patch=j, name=p[0], status="ok", de_before=12.0, de_after=4.0,
+                                   de_card_out=5.0) for j, p in enumerate(patches)])
+        cal = types.SimpleNamespace(
+            ply_path="plot.ply", metres_per_unit=0.2, model="srgb_affine", patches=patches, table=table,
+            correction={"model": "srgb_affine", "matrix": np.eye(3), "offset": np.zeros(3)},
+            stats=dict(n_patches=24, n_patches_total=24, n_cards=1, downweighted=0, de_before=12.0,
+                       de_after=4.0, de_card_out=None, grey_chroma=1.5, inconsistent_cards=[]),
+            cards=[types.SimpleNamespace(name="top-left", usable=True, face_uv=np.zeros((1, 2)),
+                                         excluded=False, centre_world=None)],
+            comparison=None)
+        fig = viz.plot_color_calibration_summary(cal)
         text = _mpl_text(fig)
-        for ch in range(3):
-            self.assertIn(
-                f"RMSE {res['rmse_before_per_channel'][ch]:.1f} -> "
-                f"{res['rmse_per_channel'][ch]:.1f}", text)
+        self.assertIn("before 12.00;  after 4.00", text)
         matplotlib.pyplot.close("all")
 
 

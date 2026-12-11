@@ -301,7 +301,7 @@ the corresponding object unloaded (or fall back to the default shown).
 | `world_transform` | 4×4 list | Cumulative transform applied on `initialize()`. Defaults to the identity matrix. |
 | `parent_id`, `parent_transform` | str, 4×4 list | Optional larger plot this one sits in, and this plot's orig → parent orig transform. `world_transform` stays its own. |
 | `baseline_id`, `baseline_transform` | str, 4×4 list | Optional baseline timepoint whose frame this plot inherits, and this plot's orig → baseline orig transform. `world_transform` (and the scale/depth keys) are then a cached baseline `world_transform @ baseline_transform`; see `substrata baseline`. |
-| `color_correction` | mapping | `matrix` (3×3 or 3×4) and `offset` (length-3) arrays applied to point-cloud colours on load; `substrata colors` also records the fit (`fit_rmse`, `fit_patches`, `fit_space`). |
+| `color_correction` | mapping | `model` (`srgb_affine`, `linear_affine` or `linear_diagonal`; default `srgb_affine`), a 3×3 `matrix` and a length-3 `offset`, applied to point-cloud colours on load (`color_calibration.apply_correction`); `substrata colors` also records the fit (`fit_cards`, `fit_patches`, `fit_de00_before`, `fit_de00`, `fit_de00_card_out`: mean ΔE00). |
 | `firefish_water_level`, `firefish_depth_sensor_offset` | float, `[x, y, z]` | Firefish depth-sensor settings (kept as a record only). |
 
 A folder of photos without a 3-D model (an *image set*) has a YAML with

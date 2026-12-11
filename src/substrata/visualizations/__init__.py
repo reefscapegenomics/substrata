@@ -43,8 +43,8 @@ from substrata.visualizations.clouds import (
     show,
 )
 from substrata.visualizations.colorcards import (
-    color_calibration_figures, plot_color_before_after, plot_color_correction_summary,
-    plot_colorchecker_card_summary, save_color_calibration_pdf,
+    color_calibration_figures, plot_color_calibration_summary, plot_color_card, plot_color_preview,
+    render_card_face, save_color_calibration_pdf,
 )
 from substrata.visualizations.photos import (
     create_annotated_video, draw_image_matches_within_camera, get_crop_img_from_masks,
@@ -90,11 +90,11 @@ __all__ = [
     "create_annotated_video", "depth_residual_figures",
     "draw_image_matches_within_camera", "encode_to_png_buffer", "get_crop_img",
     "get_crop_img_from_masks", "plot", "plot_2d", "plot_2d_ortho", "plot_cam_residuals",
-    "plot_camera_correspondence", "plot_color_before_after",
-    "plot_color_correction_summary", "plot_colorchecker_card_summary", "plot_compare",
+    "plot_camera_correspondence", "plot_color_calibration_summary", "plot_color_card",
+    "plot_color_preview", "plot_compare",
     "plot_depth_regression", "plot_measurements", "plot_pcd_context",
     "plot_pcd_correspondence", "plot_text", "plot_views", "plot_xy_pca", "plt",
-    "render_gap_fraction", "render_gap_fraction_axes", "save_align_qc_pdf",
+    "render_card_face", "render_gap_fraction", "render_gap_fraction_axes", "save_align_qc_pdf",
     "save_annotation_matches_to_pdf", "save_classifier_stats_pdf",
     "save_color_calibration_pdf", "save_cropped_image_matches_to_pdf",
     "save_curation_sheets_pdf", "save_depth_residuals_pdf",

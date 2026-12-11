@@ -319,13 +319,37 @@ substrata colonies --points <id>.annos/<id>_corals.csv --export-wide corals_colo
 
 ## Color calibration
 
-Run color calibration from the project's ColorChecker marker positions, save a QC PDF, and store the affine color correction (matrix + offset) in the project YAML as `color_correction`. The YAML is updated in place: only that key changes, and comments and relative paths are kept; the fit's RMS residual (`fit_rmse`, RGB units over the fitted patches), the number of patches fitted (`fit_patches`) and its colour space (`fit_space`: sRGB 0-255) are recorded with it and shown in the PDF's summary page. Use `--no-save-yaml` to only write the PDF. The PLY is always loaded in full when `--input` is given (never stream-decimated).
+Fit one colour correction per plot from the ColorChecker cards in it (`settings.RGL_COLOR_CALIBRATIONS`: four survey targets per card), write a QC PDF, and store the correction in the project YAML as `color_correction`. The YAML is updated in place: only that key changes, and comments and relative paths are kept. Use `--no-save-yaml` to only write the PDF.
 
-The patches are sampled within 5 mm of their centres and 3 mm of the card plane (metres), so the cloud and the markers are both taken into the project's world frame (its `world_transform`), also with `-n` and with `--markers`; run `substrata orient` first (a project without a `world_transform` is assumed to be in metres, with a warning). Each patch's measured colour is the median over the cards; a card whose value of a patch lies more than 2.5 robust SDs (1.4826 x MAD) from the cross-card median is flagged as an outlier and left out of that patch's median. The affine fit is in gamma-encoded sRGB 0-255 (not linear light).
+**Reading.** The cards are read from the plot's full-resolution PLY (`<id>.ply`; `--input` for another): a stratified PLY (`substrata stratify`) box by box, a few seconds for the plot, otherwise in one pass over the file. Nothing else is loaded. Everything is done in the PLY's own frame; the card sizes and tolerances are metres, converted with the project's `world_transform` (or `scale_factor`). A project with neither is taken to be in metres, with a warning.
+
+**Measuring.** For each card:
+
+- **Chart face.** The plane fitted to the points over the patch grid; only points within 1.5 mm of it count (`COLOR_CALIBRATION_FACE_TOL_M`).
+- **Chart coordinates.** An affine fit of the four targets in their plane.
+- **Grid refinement.** The patch grid is shifted by up to ±3 mm, in 0.5 mm steps, to where the patches are most uniform (`--no-refine` to skip).
+- **Patch measurement.** Each patch is measured in the inner square of its cell, 60 % of the pitch: the median colour, the MAD and the point count.
+- **Exclusions.** A patch with fewer than 50 points, or with more than 10 % of its points at 250 or above in a channel (saturated), is left out.
+
+**Fitting.** One correction for the plot. The cards differ mainly by the photos' mix of artificial and ambient light, which a model varying over the plot would not capture. It is a robust (Huber, IRLS) least-squares fit over every card's usable patches, of the form `--model`:
+
+- `srgb_affine` (default): `M @ rgb + b` on the 8-bit sRGB values;
+- `linear_affine`: the same in linear light;
+- `linear_diagonal`: per-channel gain and offset in linear light.
+
+The errors are CIEDE2000 (ΔE00) against the reference patches: before, after, and leave-one-card-out. The leave-one-card-out error predicts each card from the fit to the others, which is the honest estimate for the rest of the plot. The PDF compares all three models; `srgb_affine` had the lowest leave-one-card-out error on the six Samoa focal plots (mean 8.1, against 8.6 and 9.1). A card the others predict more than twice as badly as they predict each other is flagged (`(!)` in the PDF, "check:" in the output) but kept; leave it out with `--exclude-card`.
+
+**QC PDF** (`<id>_colorcal.pdf`):
+
+- a summary: the correction, the errors per card and per patch, and the model comparison;
+- the plot top-down before and after the correction (from the stratified PLY's prefix; `--no-preview` to skip);
+- one page per card: its face rendered at 0.5 mm per pixel with the sampling squares, and the measured, corrected and reference swatches with ΔE00 per patch.
+
+**YAML.** `color_correction` holds `model`, `matrix` and `offset`, and the fit summary: `fit_cards`, `fit_patches`, `fit_de00_before`, `fit_de00` and `fit_de00_card_out`.
 
 No PLY is written. Loading the project (`ProjectInitializer.initialize()`) applies `color_correction` to the point cloud in memory, so the original colours stay on disk. To write a colour-corrected PLY as an explicit extra step, use `substrata decimate -c`. Its output header is marked (`comment substrata color_correction applied`), and loading a marked PLY skips the YAML correction, so it is never applied twice. Decimating a marked PLY with `-c` again is refused.
 
-Usage: `substrata colors [--input PLY] [--markers CSV] [--output-pdf PDF] [-n N] [-s | --no-save-yaml] [--exclude-index N ...] [--exclude-name NAME ...]`
+Usage: `substrata colors [--input PLY] [--markers CSV] [--output-pdf PDF] [--model MODEL] [--exclude-card CARD ...] [--no-refine] [--no-preview] [--no-save-yaml]`
 
 ```bash
 # QC PDF + color_correction into the project YAML (auto-detects from CWD)
@@ -334,12 +358,8 @@ substrata colors
 # QC PDF only; leave the YAML unchanged
 substrata colors --no-save-yaml
 
-# Stream-sample the default YAML PLY to N vertices for a faster QC pass
-substrata colors -n 10000000
-
-# Omit specific ColorChecker cards from the fit (by 0-based index or by name)
-substrata colors --exclude-index 0 --exclude-index 3
-substrata colors --exclude-name top-left
+# Leave cards out of the fit (0-based index or name)
+substrata colors --exclude-card 2 --exclude-card top-left
 
 # Optional extra: write a colour-corrected decimated PLY
 substrata decimate -c

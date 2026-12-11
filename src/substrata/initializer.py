@@ -270,10 +270,9 @@ class ProjectInitializer:
 
         cc = yaml_config.get("color_correction")
         if cc is not None:
-            self.color_correction = {
-                "matrix": np.array(cc["matrix"], dtype=float),
-                "offset": np.array(cc["offset"], dtype=float),
-            }
+            from substrata.color_calibration import validate_correction
+
+            self.color_correction = validate_correction(cc)
 
     @property
     def pcd_filepath(self) -> str:
@@ -622,6 +621,7 @@ class ProjectInitializer:
             )
         if self.color_correction is not None:
             config["color_correction"] = {
+                "model": str(self.color_correction.get("model") or "srgb_affine"),
                 "matrix": _as_flow_sequence(self.color_correction["matrix"]),
                 "offset": _as_flow_sequence(self.color_correction["offset"]),
             }
@@ -657,8 +657,8 @@ class ProjectInitializer:
             elif key in old and _same_yaml_value(old[key], value):
                 continue
             elif key == "color_correction" and isinstance(old.get(key), dict) and all(
-                _same_yaml_value(old[key].get(k), v) for k, v in value.items()
-            ):
+                _same_yaml_value({"model": "srgb_affine", **old[key]}.get(k), v) for k, v in value.items()
+            ):  # (a missing model is the default srgb_affine)
                 continue  # (the same fit: its fit_* quality keys, from `colors`, are kept)
             changed[key] = value
         # Annotation-set settings the sidecar gives move out of the project YAML (the

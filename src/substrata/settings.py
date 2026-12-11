@@ -454,15 +454,32 @@ COLORCHECKER_MARKER_V_MIN = -_TL_TO_PATCHES_TOP / _PATCH_GRID_H
 COLORCHECKER_MARKER_U_MAX = (_MARKER_SPAN_U - _TL_TO_PATCHES_LEFT) / _PATCH_GRID_W
 COLORCHECKER_MARKER_V_MAX = (_MARKER_SPAN_V - _TL_TO_PATCHES_TOP) / _PATCH_GRID_H
 
-# Sampling and QC (units match the point cloud).
-DEFAULT_COLOR_CALIBRATION_RADIUS = 0.005
-DEFAULT_COLOR_CALIBRATION_PLANE_EPSILON = 0.003
-COLOR_CALIBRATION_OUTLIER_Z = 2.5
-# Minimum number of points (after radius + plane filtering) required for a
-# patch to produce a measured median; below this, the patch is treated as
-# "no data" and excluded from aggregation/QC.  Prevents 1-2 spurious points
-# captured outside the chart from producing a garbage measurement.
-DEFAULT_COLOR_CALIBRATION_MIN_POINTS = 5
+# substrata colors (color_calibration): the cards are read from the full-resolution PLY in a box around their
+# targets (plus this margin, metres); only points within FACE_TOL_M of the fitted chart face count; each patch
+# is measured in the inner square of its cell (PATCH_FRACTION of the cell pitch); the patch grid is shifted by
+# up to REFINE_M (in REFINE_STEP_M steps) to where the patches are most uniform
+COLOR_CALIBRATION_BOX_MARGIN_M = 0.03
+COLOR_CALIBRATION_FACE_TOL_M = 0.0015
+COLOR_CALIBRATION_PATCH_FRACTION = 0.6
+COLOR_CALIBRATION_REFINE_M = 0.003
+COLOR_CALIBRATION_REFINE_STEP_M = 0.0005
+# the refinement scores a larger square (this fraction of the pitch), which reaches the patch edges unless it
+# is centred, so the most uniform position is the centred one
+COLOR_CALIBRATION_REFINE_FRACTION = 0.9
+# a patch needs this many face points in its square, and is left out as saturated when more than
+# SATURATED_FRACTION of its points have a channel at SATURATED (8-bit) or above
+COLOR_CALIBRATION_MIN_POINTS = 50
+COLOR_CALIBRATION_SATURATED = 250
+COLOR_CALIBRATION_SATURATED_FRACTION = 0.1
+# the correction model (color_calibration.MODELS) and the Huber constant of its robust fit (in robust SDs)
+COLOR_CALIBRATION_MODEL = "srgb_affine"
+# a card whose leave-one-card-out ΔE00 is more than this times the median of the other cards' is flagged
+COLOR_CALIBRATION_INCONSISTENT_FACTOR = 2.0
+COLOR_CALIBRATION_HUBER_K = 1.345
+# QC PDF: face-on card renders (metres per pixel) and the before/after plot preview (points of the
+# stratified PLY's prefix)
+COLOR_CALIBRATION_RENDER_PX_M = 0.0005
+COLOR_CALIBRATION_PREVIEW_POINTS = 4_000_000
 
 # Per card: [tl, bl, tr, br, name]  (name is optional).
 RGL_COLOR_CALIBRATIONS = [

@@ -2,7 +2,7 @@
 import logging
 import os
 import re
-from typing import Dict, List, Optional, Sequence, Tuple, Union, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union, TYPE_CHECKING
 
 # Third-Party Libraries
 import numpy as np
@@ -416,33 +416,24 @@ class PointCloud:
         correction: Dict[str, np.ndarray],
         chunk_size: int = 5_000_000,
     ) -> None:
-        """Apply an affine colour correction to the point cloud.
+        """Apply a colour correction (the YAML ``color_correction``) to the point cloud's colours.
 
-        Operates in chunks to avoid duplicating the full colour array
-        in memory (important for large point clouds).
+        In chunks, so the colour array is not duplicated (large clouds).
 
         Args:
-            correction: Dict with ``"matrix"`` (3x3) and ``"offset"``
-                (length-3), both in 0-255 colour space.  Typically
-                obtained from ``ColorCalibrations.compute_color_correction()``.
+            correction: ``model``, ``matrix`` and ``offset``
+                (:func:`substrata.color_calibration.apply_correction`), e.g.
+                ``ColorCalibration.correction``.
             chunk_size: Number of points processed per batch.
         """
-        matrix = np.asarray(correction["matrix"], dtype=float)
-        offset = np.asarray(correction["offset"], dtype=float)
-        if matrix.shape != (3, 3):
-            raise ValueError(f"matrix must be (3,3), got {matrix.shape}")
-        if offset.shape != (3,):
-            raise ValueError(f"offset must be (3,), got {offset.shape}")
+        from substrata.color_calibration import apply_correction, validate_correction
 
+        correction = validate_correction(correction)
         colors = np.asarray(self.o3d_pcd.colors)
         n = len(colors)
         for start in tqdm(range(0, n, chunk_size), desc="Colour correction"):
             end = min(start + chunk_size, n)
-            chunk = colors[start:end] * 255.0
-            chunk = chunk @ matrix.T + offset
-            np.clip(chunk, 0.0, 255.0, out=chunk)
-            chunk /= 255.0
-            colors[start:end] = chunk
+            colors[start:end] = apply_correction(colors[start:end] * 255.0, correction) / 255.0
 
         logger.info("Applied affine colour correction to %d points", n)
 
@@ -1900,31 +1891,21 @@ def _ply_red_green_blue_layout(
     return (ro, go, bo, rt, gt, bt)
 
 
-def _validate_color_correction_dict(correction: Dict[str, np.ndarray]) -> None:
-    matrix = np.asarray(correction["matrix"], dtype=float)
-    offset = np.asarray(correction["offset"], dtype=float)
-    if matrix.shape != (3, 3):
-        raise ValueError(f"matrix must be (3,3), got {matrix.shape}")
-    if offset.shape != (3,):
-        raise ValueError(f"offset must be (3,), got {offset.shape}")
-
-
 def _apply_color_correction_vertex_chunk(
     chunk: bytes,
     rec_size: int,
     endian: str,
     layout: Tuple[int, int, int, str, str, str],
-    matrix: np.ndarray,
-    offset_vec: np.ndarray,
+    correction: Dict[str, Any],
 ) -> bytes:
     """Apply affine RGB correction in 0–255 space while preserving PLY storage types.
 
-    Matches :meth:`PointCloud.apply_color_correction` (Open3D stores colours in 0–1;
+    :func:`substrata.color_calibration.apply_correction`, as :meth:`PointCloud.apply_color_correction` (Open3D stores colours in 0–1;
     float/double PLY components are interpreted as 0–1; uchar as 0–255).
     """
+    from substrata.color_calibration import apply_correction
+
     ro, go, bo, rt, gt, bt = layout
-    m = np.asarray(matrix, dtype=np.float64)
-    o = np.asarray(offset_vec, dtype=np.float64).reshape(3)
 
     step = ply_type_sizes[rt]
     packed = rt == gt == bt and go == ro + step and bo == go + step
@@ -1939,8 +1920,7 @@ def _apply_color_correction_vertex_chunk(
     if packed and rt in ("uchar", "uint8"):
         seg = out[:, ro : ro + 3]
         rgb = seg.astype(np.float64)
-        corrected = rgb @ m.T + o
-        np.clip(corrected, 0.0, 255.0, out=corrected)
+        corrected = apply_correction(rgb, correction)
         out[:, ro : ro + 3] = np.round(corrected).astype(np.uint8)
         return out.tobytes()
 
@@ -1949,8 +1929,7 @@ def _apply_color_correction_vertex_chunk(
         edt = "<f4" if endian == "<" else ">f4"
         seg = np.ascontiguousarray(out[:, ro : ro + width])
         rgb = seg.view(edt).reshape(n, 3).astype(np.float64) * 255.0
-        corrected = rgb @ m.T + o
-        np.clip(corrected, 0.0, 255.0, out=corrected)
+        corrected = apply_correction(rgb, correction)
         packed_f = (corrected / 255.0).astype(edt)
         out[:, ro : ro + width] = packed_f.view(np.uint8).reshape(n, width)
         return out.tobytes()
@@ -1960,8 +1939,7 @@ def _apply_color_correction_vertex_chunk(
         edt = "<f8" if endian == "<" else ">f8"
         seg = np.ascontiguousarray(out[:, ro : ro + width])
         rgb = seg.view(edt).reshape(n, 3).astype(np.float64) * 255.0
-        corrected = rgb @ m.T + o
-        np.clip(corrected, 0.0, 255.0, out=corrected)
+        corrected = apply_correction(rgb, correction)
         packed_f = (corrected / 255.0).astype(edt)
         out[:, ro : ro + width] = packed_f.view(np.uint8).reshape(n, width)
         return out.tobytes()
@@ -1998,8 +1976,7 @@ def _apply_color_correction_vertex_chunk(
             bt,
         )
         v = np.array([mr, mg, mb], dtype=np.float64)
-        v = v @ m.T + o
-        np.clip(v, 0.0, 255.0, out=v)
+        v = apply_correction(v[None], correction)[0]
         struct.pack_into(
             endian + ply_type_struct[rt],
             buf,
@@ -2358,19 +2335,18 @@ def decimate_ply_file(
         chunk_bytes: Target read buffer size for streaming; each read uses the
             largest multiple of the vertex record size not exceeding this (so chunks
             always contain whole vertices).
-        color_correction: Optional dict with ``matrix`` (3×3) and ``offset`` (3,)
-            in 0–255 RGB space (same as :meth:`PointCloud.apply_color_correction`).
+        color_correction: Optional colour correction (``model``, ``matrix``, ``offset``:
+            :func:`substrata.color_calibration.apply_correction`, as
+            :meth:`PointCloud.apply_color_correction`).
             When set, RGB is adjusted per vertex as data is written (no second load).
         seed: Random seed. The default 0 makes the output reproducible (same
             input, target, seed and ``chunk_bytes`` give the same file); None
             draws a fresh sample (recorded as ``seed none``).
     """
-    matrix: Optional[np.ndarray] = None
-    offset_cc: Optional[np.ndarray] = None
     if color_correction is not None:
-        _validate_color_correction_dict(color_correction)
-        matrix = np.asarray(color_correction["matrix"], dtype=np.float64)
-        offset_cc = np.asarray(color_correction["offset"], dtype=np.float64)
+        from substrata.color_calibration import validate_correction
+
+        color_correction = validate_correction(color_correction)
 
     with open(input_path, "rb") as fin:
         fmt, endian, n_vertices, vprops, rec_size, header_lines = _parse_ply_header(
@@ -2409,7 +2385,7 @@ def decimate_ply_file(
             if color_correction is None:
                 return blob
             return _apply_color_correction_vertex_chunk(
-                blob, rec_size, endian, rgb_layout, matrix, offset_cc
+                blob, rec_size, endian, rgb_layout, color_correction
             )
 
         if k == 0:

@@ -5,6 +5,38 @@ checks it at start-up.
 
 ## 0.2.0.dev2 (unreleased)
 
+### 11 December 2026: colour calibration from the full-resolution cloud
+
+`substrata colors` / `color_calibration` was rewritten; the old method was not used in any publication or workflow,
+so it is replaced, not kept.
+
+- **Reading.** The ColorChecker cards are read from the plot's full-resolution PLY: a stratified PLY box by box, in
+  about 10 s per plot, otherwise in one pass over the file. Nothing else is loaded, and `-n` is gone. The old circle
+  sampling on the 50 M-point cloud caught about 0–20 points per patch, and on the Samoa focal plots it excluded
+  every card. At full resolution a patch holds roughly 200–800 points.
+- **Measuring.**
+  - The chart face is a fitted plane, and only points within 1.5 mm of it count.
+  - Chart coordinates come from an affine fit of the targets in their plane.
+  - The patch grid is refined by up to ±3 mm (`--no-refine`).
+  - Each patch is a 60 % square: the median, MAD and point count.
+  - Saturated patches and patches with too few points are left out.
+- **Fitting.** One correction per plot, a robust (Huber IRLS) fit over all cards' patches, replacing the
+  median-of-cards outlier rule.
+  - `--model`: `srgb_affine` (default), `linear_affine` or `linear_diagonal`.
+  - Errors are ΔE00 before, after and leave-one-card-out. On the six focal plots: 14–16 before, 6.2–8.5 after,
+    6.6–10.5 leave-one-card-out. `srgb_affine` had the lowest leave-one-card-out error in all six (mean 8.1, against
+    8.6 and 9.1).
+  - A card that disagrees with the others is flagged, not dropped. `--exclude-card` takes an index or a name and
+    replaces `--exclude-index` and `--exclude-name`.
+- **QC PDF.** A summary, the plot top-down before and after (`--no-preview`), and per card its face rendered at
+  0.5 mm per pixel with the sampling squares and the measured, corrected and reference swatches.
+- **YAML.** `color_correction` gains `model`; a missing `model` means `srgb_affine`. The fit is recorded as
+  `fit_cards`, `fit_patches`, `fit_de00_before`, `fit_de00` and `fit_de00_card_out`. Loading and `decimate -c`
+  apply the correction through `color_calibration.apply_correction`.
+- **Removed:** `ColorCalibrations`, the circle-sampling helpers and settings, `correction_residuals` and the old
+  figure functions. New figure functions: `plot_color_calibration_summary`, `plot_color_card`, `plot_color_preview`
+  and `render_card_face`.
+
 ### 3 December 2026: top-surface intercepts; visibility from above
 
 - **`get_z_intercept(s)(..., surface="top")`** (`PointCloud`): the intercept's height is the top surface within the

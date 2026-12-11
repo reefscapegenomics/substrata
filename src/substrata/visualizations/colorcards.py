@@ -1,729 +1,241 @@
-"""Colour-calibration figures.
+"""Colour-calibration QC figures (:mod:`substrata.color_calibration`).
 
-The colour-checker card (plane-normal view and measured-vs-reference grid), the
-effect of the affine colour correction and before/after point-cloud scatters,
-plus ``color_calibration_figures`` / ``save_color_calibration_pdf`` behind
-``ColorCalibrations.show`` / ``save_pdf``. The numbers come from
-:mod:`substrata.color_calibration` (``correction_residuals``,
-``fit_plane_from_corners``, ``plane_signed_distances``).
+``plot_color_calibration_summary`` (cards, models and per-patch errors), ``plot_color_preview`` (the plot before
+and after the correction, from the stratified PLY's prefix) and ``plot_color_card`` (one card: its chart face at
+full resolution with the sampling squares, and measured / corrected / reference swatches), collected by
+``color_calibration_figures`` and written by ``save_color_calibration_pdf`` (``ColorCalibration.save_pdf``).
 """
 
-# Standard Library
-import os
-from typing import Any, Dict, List, Optional
+from typing import Any, List
 
-# Third-Party Libraries
-import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
+import matplotlib.pyplot as plt
 import numpy as np
 
-# Local Modules
-from substrata import settings, pointclouds
+from substrata import settings
+
+_STATUS_COLOR = {"ok": "white", "few_points": "#d62728", "saturated": "#ff7f0e", "no_card": "#7f7f7f"}
 
 
-def _render_plane_view_on_ax(
-    ax: Any,
-    pcd_points: np.ndarray,
-    pcd_colors: np.ndarray,
-    tl: np.ndarray,
-    tr: np.ndarray,
-    bl: np.ndarray,
-    br: np.ndarray,
-    patch_centers_3d: np.ndarray,
-    patch_names: List[str],
-    radius: float,
-    title: Optional[str] = None,
-    point_size: float = 0.3,
-    margin_frac: float = 0.15,
-) -> None:
-    """Render the plane-normal view onto an existing axes object."""
-    tl = np.asarray(tl, dtype=float).reshape(3)
-    tr = np.asarray(tr, dtype=float).reshape(3)
-    bl = np.asarray(bl, dtype=float).reshape(3)
-    br = np.asarray(br, dtype=float).reshape(3)
-    origin = tl.copy()
-
-    u_axis = tr - tl
-    u_axis = u_axis / (np.linalg.norm(u_axis) + 1e-15)
-
-    v_axis = bl - tl
-    v_axis = v_axis / (np.linalg.norm(v_axis) + 1e-15)
-
-    pts = np.asarray(pcd_points, dtype=float)
-    cols = np.asarray(pcd_colors, dtype=float)
-    delta = pts - origin.reshape(1, 3)
-    proj_u = delta @ u_axis
-    proj_v = delta @ v_axis
-
-    corners_2d = np.array(
-        [
-            [0.0, 0.0],
-            [np.dot(tr - origin, u_axis), np.dot(tr - origin, v_axis)],
-            [np.dot(bl - origin, u_axis), np.dot(bl - origin, v_axis)],
-            [np.dot(br - origin, u_axis), np.dot(br - origin, v_axis)],
-        ]
-    )
-    u_min, v_min = corners_2d.min(axis=0)
-    u_max, v_max = corners_2d.max(axis=0)
-    mu = (u_max - u_min) * margin_frac
-    mv = (v_max - v_min) * margin_frac
-
-    mask = (
-        (proj_u >= u_min - mu)
-        & (proj_u <= u_max + mu)
-        & (proj_v >= v_min - mv)
-        & (proj_v <= v_max + mv)
-    )
-    proj_u = proj_u[mask]
-    proj_v = proj_v[mask]
-    cols = cols[mask]
-
-    ax.set_aspect("equal")
-    ax.scatter(
-        proj_u,
-        proj_v,
-        c=np.clip(cols, 0, 1),
-        s=point_size,
-        edgecolor="none",
-    )
-
-    centres = np.asarray(patch_centers_3d, dtype=float)
-    delta_c = centres - origin.reshape(1, 3)
-    cu = delta_c @ u_axis
-    cv = delta_c @ v_axis
-
-    for i in range(len(cu)):
-        circle = plt.Circle(
-            (cu[i], cv[i]),
-            radius,
-            fill=False,
-            edgecolor="red",
-            linewidth=2.5,
-            linestyle="--",
-        )
-        ax.add_patch(circle)
-        ax.text(
-            cu[i],
-            cv[i] - radius * 1.3,
-            patch_names[i],
-            fontsize=4,
-            ha="center",
-            va="bottom",
-            color="red",
-        )
-
-    ax.set_xlim(u_min - mu, u_max + mu)
-    ax.set_ylim(v_min - mv, v_max + mv)
-    ax.invert_yaxis()
-    if title:
-        ax.set_title(title, fontsize=9)
-    ax.set_xlabel("u  (TL → TR)")
-    ax.set_ylabel("v  (TL → BL)")
-    ax.set_rasterized(True)
+def _rgb01(v) -> tuple:
+    v = np.asarray(v, float)
+    return tuple(np.clip(np.nan_to_num(v, nan=128.0), 0, 255) / 255.0)
 
 
-def _render_comparison_grid_on_ax(
-    ax: Any,
-    patch_results: List[Dict[str, Any]],
-    outlier_mask: Optional[np.ndarray] = None,
-    title: Optional[str] = None,
-) -> None:
-    """Render a 6x4 measured-vs-reference colour grid onto an existing axes.
+def render_card_face(card: Any, px_m: float = settings.COLOR_CALIBRATION_RENDER_PX_M, margin: float = 0.08):
+    """Face-on image of a measured card: the mean colour of its face points per pixel of ``px_m`` metres.
 
-    Each cell is filled with the measured median RGB; a thick border shows
-    the reference sRGB. Outlier patches get a red cross overlay.
+    Returns:
+        (image (H, W, 3) uint8, black where empty; extent ``(u0, u1, v1, v0)`` in chart UV for imshow).
     """
-    n_cols, n_rows = 6, 4
-    border_w = 0.4
+    u0 = settings.COLORCHECKER_MARKER_U_MIN - margin
+    u1 = settings.COLORCHECKER_MARKER_U_MAX + margin
+    v0 = settings.COLORCHECKER_MARKER_V_MIN - margin
+    v1 = settings.COLORCHECKER_MARKER_V_MAX + margin
+    du, dv = px_m * np.asarray(card.uv_per_m, float)
+    w, h = max(1, int(np.ceil((u1 - u0) / du))), max(1, int(np.ceil((v1 - v0) / dv)))
+    uv, rgb = card.face_uv, card.face_rgb
+    i = np.floor((uv[:, 0] - u0) / du).astype(int)
+    j = np.floor((uv[:, 1] - v0) / dv).astype(int)
+    ok = (i >= 0) & (i < w) & (j >= 0) & (j < h)
+    acc = np.zeros((h, w, 3))
+    cnt = np.zeros((h, w))
+    np.add.at(acc, (j[ok], i[ok]), rgb[ok])
+    np.add.at(cnt, (j[ok], i[ok]), 1)
+    img = (acc / np.maximum(cnt, 1)[..., None]).astype(np.uint8)
+    return img, (u0, u0 + w * du, v0 + h * dv, v0)
 
-    ax.set_xlim(-0.5, n_cols - 0.5)
-    ax.set_ylim(n_rows - 0.5, -0.5)
-    ax.set_aspect("equal")
-    ax.axis("off")
-    if title:
-        ax.set_title(title, fontsize=9)
 
-    inset = border_w / 2
-    for idx in range(n_rows * n_cols):
-        row, col = divmod(idx, n_cols)
-        if idx >= len(patch_results):
-            continue
-        pr = patch_results[idx]
-        ref = np.clip(np.asarray(pr["ref_rgb_255"], dtype=float) / 255.0, 0, 1)
+def plot_color_card(cal: Any, index: int, width: float = 16, height: float = 6.5):
+    """One card's page: its face with the sampling squares (left) and the swatches (right).
 
-        ax.add_patch(
-            mpatches.Rectangle(
-                (col - 0.5, row - 0.5),
-                1.0,
-                1.0,
-                facecolor=ref,
-                edgecolor="none",
-            )
-        )
+    Swatches: the cell is the reference colour, the inner left half the measured colour and the inner right
+    half the corrected one, labelled with ΔE00 after correction (or why the patch was left out).
+    """
+    card = cal.cards[index]
+    t = cal.table[cal.table["card"] == index].sort_values("patch")
+    fig, (ax, sx) = plt.subplots(1, 2, figsize=(width, height), gridspec_kw={"width_ratios": [1.45, 1]})
+    ok = t["status"] == "ok"
+    head = f"{card.name}  ({', '.join(card.labels)})"
+    if card.face_uv is not None and len(card.face_uv):
+        sub = (f"{card.n_read:,} points read, {len(card.face_uv):,} on the chart face (plane RMS "
+               f"{card.plane_rms_m * 1000:.1f} mm); grid shift {card.shift_m[0] * 1000:+.1f} / "
+               f"{card.shift_m[1] * 1000:+.1f} mm")
+        if ok.any() and "de_after" in t:
+            sub += f";  ΔE00 {t.loc[ok, 'de_before'].mean():.1f} → {t.loc[ok, 'de_after'].mean():.1f}"
+            if t.loc[ok, "de_card_out"].notna().any():
+                sub += f", leave-this-card-out {t.loc[ok, 'de_card_out'].mean():.1f}"
+        if card.centre_world is not None:
+            sub += f";  world z {card.centre_world[2]:.2f}"
+        img, ext = render_card_face(card)
+        ax.imshow(img, extent=ext, interpolation="nearest")
+        half = settings.COLOR_CALIBRATION_PATCH_FRACTION / 2
+        pu, pv = 1 / 6, 1 / 4
+        for (_n, cu, cv, *_r), (_, row) in zip(cal.patches, t.iterrows()):
+            col = _STATUS_COLOR.get(row["status"], "white")
+            ax.add_patch(mpatches.Rectangle((cu - half * pu, cv - half * pv), 2 * half * pu, 2 * half * pv,
+                                            fill=False, ec=col, lw=1.2, ls="-" if row["status"] == "ok" else "--"))
+        ax.set_xlim(ext[0], ext[1])
+        ax.set_ylim(ext[2], ext[3])
+        ax.set_xlabel("chart u")
+        ax.set_ylabel("chart v")
+    else:
+        sub = "excluded" if card.excluded else "targets missing from the markers"
+        ax.text(0.5, 0.5, sub, ha="center", va="center", transform=ax.transAxes)
+        ax.set_axis_off()
+    ax.set_title(f"chart face at {settings.COLOR_CALIBRATION_RENDER_PX_M * 1000:g} mm/px; squares = sampled "
+                 "(dashed: left out)", fontsize=9)
 
-        med = pr.get("median_rgb_0_1")
-        if med is not None:
-            meas = np.clip(np.asarray(med, dtype=float), 0, 1)
-            ax.add_patch(
-                mpatches.Rectangle(
-                    (col - 0.5 + inset, row - 0.5 + inset),
-                    1.0 - 2 * inset,
-                    1.0 - 2 * inset,
-                    facecolor=meas,
-                    edgecolor="none",
-                )
-            )
+    for (_n, cu, cv, *_r), (_, row) in zip(cal.patches, t.iterrows()):
+        x, y = int(cu * 6), 3 - int(cv * 4)
+        sx.add_patch(mpatches.Rectangle((x, y), 1, 1, fc=_rgb01(row[["ref_r", "ref_g", "ref_b"]]), ec="white"))
+        if np.isfinite(row["meas_r"]):
+            sx.add_patch(mpatches.Rectangle((x + 0.15, y + 0.2), 0.35, 0.6,
+                                            fc=_rgb01(row[["meas_r", "meas_g", "meas_b"]]), ec="none"))
+        if np.isfinite(row.get("corr_r", np.nan)):
+            sx.add_patch(mpatches.Rectangle((x + 0.5, y + 0.2), 0.35, 0.6,
+                                            fc=_rgb01(row[["corr_r", "corr_g", "corr_b"]]), ec="none"))
+        if row["status"] == "ok" and np.isfinite(row.get("de_after", np.nan)):
+            label = f"ΔE {row['de_after']:.1f}"
         else:
-            ax.add_patch(
-                mpatches.Rectangle(
-                    (col - 0.5 + inset, row - 0.5 + inset),
-                    1.0 - 2 * inset,
-                    1.0 - 2 * inset,
-                    facecolor="white",
-                    edgecolor="0.4",
-                    linewidth=0.5,
-                )
-            )
-            x0 = col - 0.5 + inset
-            y0 = row - 0.5 + inset
-            s = 1.0 - 2 * inset
-            ax.plot(
-                [x0, x0 + s],
-                [y0, y0 + s],
-                color="0.4",
-                linewidth=1.2,
-                clip_on=True,
-            )
-            ax.plot(
-                [x0 + s, x0],
-                [y0, y0 + s],
-                color="0.4",
-                linewidth=1.2,
-                clip_on=True,
-            )
-
-        if outlier_mask is not None and idx < len(outlier_mask) and outlier_mask[idx]:
-            x0, y0 = col - 0.5, row - 0.5
-            ax.plot(
-                [x0, x0 + 1],
-                [y0, y0 + 1],
-                color="red",
-                linewidth=2.5,
-                clip_on=True,
-            )
-            ax.plot(
-                [x0 + 1, x0],
-                [y0, y0 + 1],
-                color="red",
-                linewidth=2.5,
-                clip_on=True,
-            )
-
-
-def plot_colorchecker_card_summary(
-    pcd_points: np.ndarray,
-    pcd_colors: np.ndarray,
-    tl: np.ndarray,
-    tr: np.ndarray,
-    bl: np.ndarray,
-    br: np.ndarray,
-    patch_centers_3d: np.ndarray,
-    patch_names: List[str],
-    patch_results: List[Dict[str, Any]],
-    radius: float,
-    outlier_mask: Optional[np.ndarray] = None,
-    title: Optional[str] = None,
-    point_size: float = 0.3,
-    margin_frac: float = 0.15,
-    width: int = 16,
-    height: int = 5,
-) -> Any:
-    """Side-by-side plane-normal view (left) and colour comparison grid (right).
-
-    Args:
-        pcd_points: (N, 3) point positions.
-        pcd_colors: (N, 3) colours in 0-1 range.
-        tl, tr, bl, br: 3D corner positions of the marker quad.
-        patch_centers_3d: (M, 3) world positions of each patch centre.
-        patch_names: Length-M list of patch labels.
-        patch_results: Per-patch dicts with ``median_rgb_0_1`` and ``ref_rgb_255``.
-        radius: Sampling radius drawn as circles.
-        outlier_mask: Boolean array, length ``len(patch_results)``.
-            True marks the patch as an outlier (red cross overlay).
-        title: Overall figure title.
-        point_size: Scatter marker size for point cloud.
-        margin_frac: Margin around corner bounds.
-        width: Figure width in inches.
-        height: Figure height in inches.
-
-    Returns:
-        matplotlib Figure.
-    """
-    fig, (ax_plane, ax_grid) = plt.subplots(
-        1,
-        2,
-        figsize=(width, height),
-        gridspec_kw={"width_ratios": [3, 2]},
-    )
-
-    _render_plane_view_on_ax(
-        ax_plane,
-        pcd_points,
-        pcd_colors,
-        tl,
-        tr,
-        bl,
-        br,
-        patch_centers_3d,
-        patch_names,
-        radius,
-        title="Plane-normal view",
-        point_size=point_size,
-        margin_frac=margin_frac,
-    )
-
-    _render_comparison_grid_on_ax(
-        ax_grid,
-        patch_results,
-        outlier_mask=outlier_mask,
-        title="Measured (inner) vs reference (border)",
-    )
-
-    if title:
-        fig.suptitle(title, fontsize=11, y=1.02)
-    plt.tight_layout()
+            label = row["status"].replace("_", " ")
+        sx.text(x + 0.5, y + 0.05, label, ha="center", va="bottom", fontsize=7,
+                bbox=dict(fc="white", ec="none", alpha=0.7, pad=0.5))
+    sx.set_xlim(0, 6)
+    sx.set_ylim(0, 4)
+    sx.set_aspect("equal")
+    sx.set_axis_off()
+    sx.set_title("cell = reference;  inner left = measured, inner right = corrected", fontsize=9)
+    fig.suptitle(f"{head}\n{sub}", fontsize=10)
+    fig.tight_layout()
     return fig
 
 
-def _render_swatch_grid_on_ax(
-    ax: Any,
-    colors_255: np.ndarray,
-    patch_names: List[str],
-    outlier_mask: Optional[np.ndarray] = None,
-    title: Optional[str] = None,
-) -> None:
-    """Render a plain 6x4 colour swatch grid onto an existing axes.
-
-    Args:
-        colors_255: (24, 3) array of RGB values in 0-255.
-        patch_names: Length-24 list of patch labels.
-        outlier_mask: Optional boolean array; True draws a red cross.
-        title: Axes title.
-    """
-    n_cols, n_rows = 6, 4
-    ax.set_xlim(-0.5, n_cols - 0.5)
-    ax.set_ylim(n_rows - 0.5, -0.5)
-    ax.set_aspect("equal")
-    ax.axis("off")
-    if title:
-        ax.set_title(title, fontsize=9)
-
-    for idx in range(n_rows * n_cols):
-        row, col = divmod(idx, n_cols)
-        if idx >= len(colors_255):
-            continue
-        raw = np.asarray(colors_255[idx], dtype=float)
-        if not np.all(np.isfinite(raw)):
-            ax.add_patch(
-                mpatches.Rectangle(
-                    (col - 0.5, row - 0.5),
-                    1.0,
-                    1.0,
-                    facecolor="white",
-                    edgecolor="0.4",
-                    linewidth=0.5,
-                )
-            )
-            ax.plot(
-                [col - 0.5, col + 0.5],
-                [row - 0.5, row + 0.5],
-                color="0.4",
-                linewidth=1.2,
-            )
-            ax.plot(
-                [col + 0.5, col - 0.5],
-                [row - 0.5, row + 0.5],
-                color="0.4",
-                linewidth=1.2,
-            )
-            ax.text(
-                col,
-                row,
-                patch_names[idx],
-                ha="center",
-                va="center",
-                fontsize=5,
-                color="0.4",
-            )
-            continue
-        c = np.clip(raw / 255.0, 0, 1)
-        ax.add_patch(
-            mpatches.Rectangle(
-                (col - 0.5, row - 0.5),
-                1.0,
-                1.0,
-                facecolor=c,
-                edgecolor="grey",
-                linewidth=0.3,
-            )
-        )
-
-        lum = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
-        txt_col = "white" if lum < 0.45 else "black"
-        ax.text(
-            col,
-            row,
-            patch_names[idx],
-            ha="center",
-            va="center",
-            fontsize=5,
-            color=txt_col,
-        )
-
-        if outlier_mask is not None and idx < len(outlier_mask) and outlier_mask[idx]:
-            x0, y0 = col - 0.5, row - 0.5
-            ax.plot([x0, x0 + 1], [y0, y0 + 1], color="red", linewidth=2.5)
-            ax.plot([x0 + 1, x0], [y0, y0 + 1], color="red", linewidth=2.5)
-
-
-def plot_color_correction_summary(
-    measured_rgb_255: np.ndarray,
-    reference_rgb_255: np.ndarray,
-    correction: Dict[str, np.ndarray],
-    patch_names: List[str],
-    outlier_mask: Optional[np.ndarray] = None,
-    title: Optional[str] = None,
-    width: int = 16,
-    height: int = 10,
-    residuals: Optional[Dict[str, Any]] = None,
-) -> Any:
-    """Summary figure showing the effect of the affine colour correction.
-
-    Top row: three 6x4 swatch grids (Measured / Corrected / Reference).
-    Bottom row: per-channel scatter plots (R, G, B) with before and after.
-
-    Args:
-        measured_rgb_255: (N, 3) measured median RGB in 0-255.
-        reference_rgb_255: (N, 3) reference sRGB in 0-255.
-        correction: Dict with ``"matrix"`` (3x3) and ``"offset"`` (3,).
-        patch_names: Patch label strings.
-        outlier_mask: Optional boolean array for the measured grid (patches
-            left out of the fit).
-        title: Overall figure title.
-        width: Figure width in inches.
-        height: Figure height in inches.
-        residuals: The fit's
-            :func:`substrata.color_calibration.correction_residuals` (the
-            per-channel RMSE in the panel titles). If None, computed here over
-            the patches not in ``outlier_mask``.
-
-    Returns:
-        matplotlib Figure.
-    """
-    from substrata import color_calibration
-
-    if residuals is None:
-        fit_mask = np.isfinite(np.asarray(measured_rgb_255, dtype=float)).all(axis=1)
-        if outlier_mask is not None:
-            fit_mask &= ~np.asarray(outlier_mask, dtype=bool)
-        residuals = color_calibration.correction_residuals(
-            measured_rgb_255, reference_rgb_255, correction, fit_mask
-        )
-    matrix = np.asarray(correction["matrix"], dtype=float)
-    offset = np.asarray(correction["offset"], dtype=float)
-    corrected = np.clip(measured_rgb_255 @ matrix.T + offset, 0, 255)
-
+def plot_color_calibration_summary(cal: Any, width: float = 16, height: float = 10):
+    """Summary page: the correction and its errors, the model comparison, per-card and per-patch ΔE00."""
     fig = plt.figure(figsize=(width, height))
-    gs = fig.add_gridspec(2, 3, hspace=0.35, wspace=0.25)
+    gs = fig.add_gridspec(2, 2, height_ratios=[1, 1.15], hspace=0.35, wspace=0.18)
+    tx = fig.add_subplot(gs[0, 0])
+    tx.set_axis_off()
+    s, c = cal.stats, cal.correction
+    lines = [f"PLY: {cal.ply_path}", f"metres per unit: {cal.metres_per_unit:.5f}", ""]
+    if c is None:
+        lines.append(f"No correction: {s.get('n_patches', 0)} usable patches")
+    else:
+        out = f";  leave-one-card-out {s['de_card_out']:.2f}" if s.get("de_card_out") is not None else ""
+        lines += [f"model {c['model']}: {s['n_patches']}/{s['n_patches_total']} patches on {s['n_cards']} cards "
+                  f"({s['downweighted']} down-weighted)",
+                  f"ΔE00 (mean): before {s['de_before']:.2f};  after {s['de_after']:.2f}{out}",
+                  f"neutral patches' chroma after correction: {s['grey_chroma']:.2f}",
+                  (f"(!) disagrees with the other cards: {', '.join(s['inconsistent_cards'])} "
+                   "(--exclude-card to leave out)") if s.get("inconsistent_cards") else "", "",
+                  "matrix | offset" + ("  (linear light)" if c["model"].startswith("linear") else "  (sRGB 0-255)")]
+        for i in range(3):
+            lines.append("  " + "  ".join(f"{v:8.4f}" for v in c["matrix"][i]) + f"  |  {c['offset'][i]:9.4f}")
+    tx.text(0, 1, "\n".join(lines), va="top", family="monospace", fontsize=9)
 
-    ax_meas = fig.add_subplot(gs[0, 0])
-    ax_corr = fig.add_subplot(gs[0, 1])
-    ax_ref = fig.add_subplot(gs[0, 2])
+    tb = fig.add_subplot(gs[0, 1])
+    tb.set_axis_off()
+    rows = []
+    for i, card in enumerate(cal.cards):
+        t = cal.table[cal.table["card"] == i]
+        ok = t["status"] == "ok"
+        z = f"{card.centre_world[2]:.2f}" if card.centre_world is not None else ""
+        if not card.usable or card.face_uv is None or "de_after" not in t:
+            rows.append([card.name, z, "excluded" if card.excluded else f"{int(ok.sum())}/{len(t)}", "", "", ""])
+            continue
+        name = card.name + ("  (!)" if card.name in (cal.stats.get("inconsistent_cards") or []) else "")
+        rows.append([name, z, f"{int(ok.sum())}/{len(t)}", f"{t.loc[ok, 'de_before'].mean():.1f}",
+                     f"{t.loc[ok, 'de_after'].mean():.1f}",
+                     f"{t.loc[ok, 'de_card_out'].mean():.1f}" if t.loc[ok, "de_card_out"].notna().any() else ""])
+    tab = tb.table(cellText=rows, colLabels=["card", "world z", "patches", "ΔE before", "ΔE after",
+                                             "ΔE card out"], loc="upper center", cellLoc="center")
+    tab.auto_set_font_size(False)
+    tab.set_fontsize(9)
+    tab.scale(1, 1.4)
+    if cal.comparison is not None:
+        cmp_rows = [[r.model, f"{r.de_fit:.2f}", f"{r.de_card_out:.2f}" if np.isfinite(r.de_card_out) else "",
+                     "← used" if r.model == cal.model else ""] for r in cal.comparison.itertuples()]
+        t2 = tb.table(cellText=cmp_rows, colLabels=["model", "ΔE fit", "ΔE card out", ""],
+                      loc="lower center", cellLoc="center")
+        t2.auto_set_font_size(False)
+        t2.set_fontsize(9)
+        t2.scale(1, 1.4)
 
-    _render_swatch_grid_on_ax(
-        ax_meas,
-        measured_rgb_255,
-        patch_names,
-        outlier_mask=outlier_mask,
-        title="Measured",
-    )
-    _render_swatch_grid_on_ax(
-        ax_corr,
-        corrected,
-        patch_names,
-        title="Corrected",
-    )
-    _render_swatch_grid_on_ax(
-        ax_ref,
-        reference_rgb_255,
-        patch_names,
-        title="Reference",
-    )
-
-    channel_names = ["Red", "Green", "Blue"]
-    channel_colors = ["tab:red", "tab:green", "tab:blue"]
-    for ch in range(3):
-        ax = fig.add_subplot(gs[1, ch])
-        ref_ch = reference_rgb_255[:, ch]
-        meas_ch = measured_rgb_255[:, ch]
-        corr_ch = corrected[:, ch]
-
-        ax.scatter(
-            ref_ch,
-            meas_ch,
-            s=30,
-            alpha=0.4,
-            color=channel_colors[ch],
-            label="Before",
-            edgecolors="none",
-        )
-        ax.scatter(
-            ref_ch,
-            corr_ch,
-            s=30,
-            marker="D",
-            color=channel_colors[ch],
-            label="After",
-            edgecolors="black",
-            linewidths=0.3,
-        )
-
-        ax.plot([0, 255], [0, 255], "k--", linewidth=0.8, alpha=0.5)
-        ax.set_xlim(0, 260)
-        ax.set_ylim(0, 260)
-        ax.set_xlabel("Reference", fontsize=8)
-        ax.set_ylabel("Measured / Corrected", fontsize=8)
-        ax.tick_params(labelsize=7)
-
-        rmse_before = float(residuals["rmse_before_per_channel"][ch])
-        rmse_after = float(residuals["rmse_per_channel"][ch])
-        ax.set_title(
-            f"{channel_names[ch]}  (RMSE {rmse_before:.1f} -> {rmse_after:.1f})",
-            fontsize=9,
-        )
-        ax.legend(fontsize=7, loc="upper left")
-
-    if title:
-        fig.suptitle(title, fontsize=12, y=1.01)
-    plt.tight_layout()
+    ax = fig.add_subplot(gs[1, :])
+    t = cal.table[cal.table["status"] == "ok"]
+    if len(t) and "de_after" in t:
+        g = t.groupby("patch")
+        x = np.arange(len(cal.patches))
+        ax.bar(x - 0.2, g["de_before"].mean().reindex(x), 0.4, label="before", color="#bbbbbb")
+        ax.bar(x + 0.2, g["de_after"].mean().reindex(x), 0.4, label="after",
+               color=[_rgb01(p[3:6]) for p in cal.patches], ec="black", lw=0.5)
+        if t["de_card_out"].notna().any():
+            ax.plot(x + 0.2, g["de_card_out"].mean().reindex(x), "k_", ms=12, mew=2, label="leave-one-card-out")
+        ax.set_xticks(x, [p[0] for p in cal.patches], rotation=60, ha="right", fontsize=8)
+        ax.set_ylabel("ΔE00 (mean over cards)")
+        ax.legend(fontsize=8)
+        ax.grid(axis="y", alpha=0.3)
+    ax.set_title("per patch", fontsize=10)
+    fig.suptitle("Colour calibration", fontsize=12)
     return fig
 
 
-def plot_color_before_after(
-    pcd: Any,
-    correction: Dict[str, np.ndarray],
-    max_output_points: int = 500_000,
-    point_size: float = 1,
-    width: int = 16,
-    height: int = 6,
-    title: Optional[str] = None,
-) -> Any:
-    """Side-by-side 2D scatter of the point cloud before and after colour correction.
+def plot_color_preview(cal: Any, points=None, width: float = 16, height: float = 8, max_px: int = 1400):
+    """The plot top-down before and after the correction (world frame), from a uniform sample of the cloud
+    (``cal.preview_points()``). Returns None without points or a correction."""
+    from substrata.color_calibration import apply_correction
 
-    A small decimated copy is created so memory stays low.
-
-    Args:
-        pcd: PointCloud (substrata or Open3D).
-        correction: Dict with ``"matrix"`` (3x3) and ``"offset"`` (3,).
-        max_output_points: Number of points in the decimated preview.
-        point_size: Scatter marker size.
-        width: Figure width in inches.
-        height: Figure height in inches.
-        title: Optional suptitle.
-
-    Returns:
-        matplotlib Figure.
-    """
-    dec = pointclouds.get_decimated_pcd(pcd, max_output_points)
-    pts = dec.points
-    colors_before = np.clip(dec.colors, 0, 1)
-
-    matrix = np.asarray(correction["matrix"], dtype=float)
-    offset = np.asarray(correction["offset"], dtype=float)
-    corrected_255 = np.clip(dec.colors * 255.0 @ matrix.T + offset, 0, 255)
-    colors_after = corrected_255 / 255.0
-
-    fig, (ax_before, ax_after) = plt.subplots(
-        1,
-        2,
-        figsize=(width, height),
-        sharex=True,
-        sharey=True,
-    )
-    for ax, cols, label in [
-        (ax_before, colors_before, "Before correction"),
-        (ax_after, colors_after, "After correction"),
-    ]:
+    if cal.correction is None:
+        return None
+    if points is None:
+        points = cal.preview_points()
+    if points is None:
+        return None
+    xyz, rgb = points
+    lo, hi = xyz[:, :2].min(0), xyz[:, :2].max(0)
+    px = max((hi - lo).max() / max_px, 1e-9)
+    w, h = int((hi[0] - lo[0]) / px) + 1, int((hi[1] - lo[1]) / px) + 1
+    i = ((xyz[:, 0] - lo[0]) / px).astype(int)
+    j = ((hi[1] - xyz[:, 1]) / px).astype(int)
+    order = np.argsort(xyz[:, 2])  # higher points drawn last (on top)
+    wide = (hi[0] - lo[0]) > 1.6 * (hi[1] - lo[1])  # a long plot: before above after
+    fig, axes = plt.subplots(2 if wide else 1, 1 if wide else 2, figsize=(width, height))
+    for ax, cols, title in ((axes[0], rgb.astype(float), "before"),
+                            (axes[1], apply_correction(rgb, cal.correction), "after")):
+        img = np.full((h, w, 3), 255, np.uint8)
+        img[j[order], i[order]] = np.clip(cols[order], 0, 255).astype(np.uint8)
+        ax.imshow(img, extent=(lo[0], hi[0], lo[1], hi[1]), interpolation="nearest")
+        ax.set_title(title)
         ax.set_aspect("equal")
-        ax.scatter(
-            pts[:, 0],
-            pts[:, 1],
-            c=cols,
-            s=point_size,
-            edgecolor="none",
-        )
-        ax.set_title(label, fontsize=10)
-        ax.set_rasterized(True)
-
-    if title:
-        fig.suptitle(title, fontsize=12, y=1.01)
-    plt.tight_layout()
+    fig.suptitle(f"Top-down, {len(xyz):,} points (world frame)", fontsize=11)
+    fig.tight_layout()
     return fig
 
 
-def color_calibration_figures(
-    cc,
-    pcd,
-    margin_frac=0.15,
-    point_size=25,
-    plane_thickness=0.01,
-    width=16,
-    height=5,
-):
-    """QC figures of a sampled :class:`~substrata.color_calibration.ColorCalibrations`.
-
-    Per valid card: the face-on view of the cloud around the card with the
-    sampling circles, next to the measured patch colours framed by the
-    reference (:func:`plot_colorchecker_card_summary`). With a fitted
-    correction also :func:`plot_color_correction_summary` (titled with the
-    fit's ``fit_stats``, panels with its ``fit_residuals``) and
-    :func:`plot_color_before_after`. ``ColorCalibrations.show`` samples the
-    cloud and fits the correction first when needed.
-
-    Args:
-        cc: The ``ColorCalibrations`` (already sampled).
-        pcd: PointCloud with colours.
-        margin_frac: Extra margin around corners as fraction of card extent.
-        point_size: Scatter marker size for the projected points.
-        plane_thickness: Only points within this distance (metres) of the card
-            plane are shown.
-        width: Figure width in inches.
-        height: Figure height in inches.
-
-    Returns:
-        list: matplotlib figures.
-    """
-    from substrata import color_calibration
-
-    sample_r = float(settings.DEFAULT_COLOR_CALIBRATION_RADIUS)
-    aggregating = set(cc._aggregation_card_indices or ())
-
-    figs: List[Any] = []
-    for i, card in enumerate(cc.data):
-        if i in cc._excluded_card_indices:
-            continue
-        if not card.has_all_corners() or not card.patch_results:
-            continue
-
-        corners = np.array([
-            card.tl_coords, card.tr_coords,
-            card.bl_coords, card.br_coords,
-        ])
-        centre = corners.mean(axis=0)
-        diag = np.max(np.linalg.norm(corners - centre, axis=1))
-        fetch_radius = diag * (1.0 + margin_frac)
-
-        sub = pcd.subsample_pointcloud_by_radius(centre, fetch_radius)
-        pts = np.asarray(sub.points)
-        cols = np.asarray(getattr(sub, "colors", np.ones_like(pts)))
-        if pts.shape[0] == 0:
-            continue
-
-        normal, origin = color_calibration.fit_plane_from_corners(
-            card.tl_coords, card.tr_coords, card.bl_coords,
-        )
-        signed_dist = color_calibration.plane_signed_distances(pts, origin, normal)
-        slab_mask = np.abs(signed_dist) <= plane_thickness
-        pts = pts[slab_mask]
-        cols = cols[slab_mask]
-        if pts.shape[0] == 0:
-            continue
-
-        patch_centers = np.array([
-            pr["world_xyz"] for pr in card.patch_results
-        ])
-        patch_names = [pr["name"] for pr in card.patch_results]
-        status = "" if i in aggregating else "  [EXCLUDED: missing patches]"
-        card_title = (
-            f"Card {i + 1}: "
-            f"{card.name or card.tl_label + ' … ' + card.br_label}"
-            f"{status}"
-        )
-
-        om = (
-            cc.outlier_mask[i]
-            if cc.outlier_mask is not None
-            else np.zeros(len(card.patch_results), dtype=bool)
-        )
-        fig = plot_colorchecker_card_summary(
-            pcd_points=pts,
-            pcd_colors=cols,
-            tl=card.tl_coords,
-            tr=card.tr_coords,
-            bl=card.bl_coords,
-            br=card.br_coords,
-            patch_centers_3d=patch_centers,
-            patch_names=patch_names,
-            patch_results=card.patch_results,
-            outlier_mask=om,
-            radius=sample_r,
-            title=card_title,
-            point_size=point_size,
-            margin_frac=margin_frac,
-            width=width,
-            height=height,
-        )
-        figs.append(fig)
-
-    if cc.color_correction is not None and cc.median_rgb_255_per_patch is not None:
-        ref = np.array(
-            [[r, g, b] for (_, _, _, r, g, b) in cc.patch_definitions],
-            dtype=float,
-        )
-        names = [name for (name, *_rest) in cc.patch_definitions]
-        global_om = None
-        if cc.patch_fit_mask is not None:
-            global_om = ~np.asarray(cc.patch_fit_mask, dtype=bool)
-        title = "Colour Correction Summary"
-        if cc.fit_stats:
-            fs = cc.fit_stats
-            title += (f" (fit RMSE {fs['rmse']:.2f} RGB units, "
-                      f"{fs['n_patches_fit']}/{fs['n_patches']} patches, "
-                      f"{fs['space']})")
-        figs.append(plot_color_correction_summary(
-            measured_rgb_255=cc.median_rgb_255_per_patch,
-            reference_rgb_255=ref,
-            correction=cc.color_correction,
-            patch_names=names,
-            outlier_mask=global_om,
-            title=title,
-            residuals=getattr(cc, "fit_residuals", None),
-        ))
-        figs.append(plot_color_before_after(
-            pcd=pcd,
-            correction=cc.color_correction,
-            title="Point Cloud Before / After Colour Correction",
-        ))
-
+def color_calibration_figures(cal: Any, preview: bool = True) -> List[Any]:
+    """The QC figures of a run :class:`~substrata.color_calibration.ColorCalibration`: the summary, the
+    preview (optional; stratified PLY only) and one page per card."""
+    figs = [plot_color_calibration_summary(cal)]
+    if preview:
+        f = plot_color_preview(cal)
+        if f is not None:
+            figs.append(f)
+    figs += [plot_color_card(cal, i) for i in range(len(cal.cards))]
     return figs
 
 
-def save_color_calibration_pdf(cc, pcd, filepath=None):
-    """Save ``cc.show(pcd)``'s figures to a PDF with a non-interactive backend.
-
-    Default path: ``<cloud base>_color_calibration.pdf``.
-    """
+def save_color_calibration_pdf(cal: Any, filepath: str, preview: bool = True) -> None:
+    """Write :func:`color_calibration_figures` to a PDF (non-interactive backend)."""
     import matplotlib
     from matplotlib.backends.backend_pdf import PdfPages
 
-    backend_original = matplotlib.get_backend()
+    backend = matplotlib.get_backend()
     matplotlib.use("Agg", force=True)
     try:
-        if filepath is None:
-            base, _ext = os.path.splitext(pcd.filepath)
-            filepath = f"{base}_color_calibration.pdf"
         with PdfPages(filepath) as pdf:
-            for fig in cc.show(pcd):
+            for fig in color_calibration_figures(cal, preview=preview):
                 pdf.savefig(fig)
+                plt.close(fig)
     finally:
-        matplotlib.use(backend_original, force=True)
+        matplotlib.use(backend, force=True)

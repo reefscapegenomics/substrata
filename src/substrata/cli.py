@@ -411,7 +411,7 @@ def handle_decimate(args):
     if getattr(args, "color_calibrate", False):
         if init.color_correction is None:
             raise SystemExit(
-                "No color_correction in project YAML. Run `substrata colors -s` first, "
+                "No color_correction in project YAML. Run `substrata colors` first, "
                 "or add color_correction to the YAML."
             )
         color_correction = init.color_correction
@@ -675,121 +675,50 @@ def handle_scalebars(args):
 
 
 def handle_colors(args):
-    """Colour calibration QC PDF, and the affine correction in the project YAML.
+    """Colour calibration from the plot's ColorChecker cards: QC PDF and the YAML ``color_correction``.
 
-    The fitted ``color_correction`` (matrix + offset) is written to the project
-    YAML by default (``--no-save-yaml`` to skip); loading the project then
-    applies it to the point cloud. No PLY is written: a colour-corrected copy
-    is an explicit extra step (``substrata decimate -c``).
+    The cards are read from the full-resolution PLY (``color_calibration``: a stratified PLY box by box,
+    another PLY in one scan). The correction is written to the project YAML by default (``--no-save-yaml``
+    to skip); loading the project then applies it to the point cloud. No PLY is written: a colour-corrected
+    copy is an explicit extra step (``substrata decimate -c``).
     """
-    from substrata.color_calibration import ColorCalibrations
-    from substrata.initializer import ProjectInitializer
+    from substrata.color_calibration import ColorCalibration
+    from substrata.initializer import ProjectInitializer, set_project_yaml_keys
 
     _base, cwd = _cwd_base()
     init = ProjectInitializer(path=cwd, local=getattr(args, "local", False))
-
-    if args.input:
-        init.pcd_filepath = args.input
-
-    markers_path = args.markers or init.markers_filepath
-    if not markers_path:
-        raise SystemExit(
-            "No markers file found. Provide --markers or set markers in the project YAML."
+    try:
+        cal = ColorCalibration.from_project(
+            init, ply_path=args.input, markers=args.markers,
+            exclude=args.exclude or (), model=args.model, refine=args.refine,
         )
-
-    # If -n/--points is provided, always honor it (streaming load with that
-    # cap), regardless of whether the PLY came from --input or the YAML.
-    # Without -n, defer to the full project initializer; PointCloud's
-    # memory-aware cap will still protect against OOM on huge files.
-    points_cap = getattr(args, "points", None)
-
-    # The cloud and the markers must be in the same frame, and that frame in
-    # metres: the sampling radius and plane tolerance
-    # (settings.DEFAULT_COLOR_CALIBRATION_RADIUS / _PLANE_EPSILON) are metres.
-    # Both are therefore taken into the project's world frame.
-    world = np.asarray(init.world_transform, dtype=float)
-    if points_cap is not None:
-        pcd_path = init.ply_filepath
-        if not pcd_path:
-            raise SystemExit(
-                "No input PLY found. Provide --input/--ply or ensure the project YAML "
-                "specifies a ply file."
-            )
-        pcd = PointCloud(pcd_path, max_points=int(points_cap))
-        pcd.apply_transform(world)
-        markers = Annotations(markers_path, orig_coords_only=True)
-        markers.apply_transform(world)
-    else:
-        init.initialize(apply_color_correction=False)
-        if init.pcd is None:
-            raise SystemExit(
-                "No point cloud loaded. Provide --input/--ply or ensure the project YAML "
-                "specifies a ply file."
-            )
-        if args.markers:
-            # init.markers (if any) were moved into the world frame by
-            # initialize(); a CSV given here is read in the model frame
-            markers = Annotations(args.markers, orig_coords_only=True)
-            markers.apply_transform(world)
-        else:
-            markers = init.markers
-        if markers is None:
-            raise SystemExit(
-                "No markers loaded. Provide --markers or ensure markers exist in the project."
-            )
-        pcd = init.pcd
-    if np.allclose(world, np.eye(4)):
-        print("Warning: the project has no world_transform: the colour sampling "
-              "radii are in metres, so the cloud is assumed to be in metres "
-              "(run `substrata orient` first otherwise).", file=sys.stderr)
-
-    ex_idx = getattr(args, "exclude_indices", None) or None
-    ex_names = getattr(args, "exclude_names", None) or None
-    cc = ColorCalibrations(
-        calibration_data=settings.RGL_COLOR_CALIBRATIONS,
-        target_data=markers,
-        pcd=pcd,
-        exclude_card_indices=ex_idx,
-        exclude_names=ex_names,
-    )
+    except ValueError as e:
+        raise SystemExit(f"colors: {e}")
+    if np.allclose(np.asarray(init.world_transform, float), np.eye(4)) and not init.scale_factor:
+        print("Warning: the project has neither a world_transform nor a scale_factor: the PLY is taken to be "
+              "in metres (the card sizes and tolerances are metres).", file=sys.stderr)
+    print(f"Reading the cards from {os.path.basename(cal.ply_path)}")
+    cal.run()
+    print(cal.summary())
     output_pdf = args.output_pdf or _get_output_filepath(init, "colorcal.pdf")
-    cc.save_pdf(filepath=output_pdf)
+    cal.save_pdf(output_pdf, preview=args.preview)
     print(f"Saved colour calibration PDF: {output_pdf}")
 
-    if getattr(args, "save_yaml", False):
-        if cc.color_correction is None:
-            print(
-                "Warning: no colour correction computed (no valid ColorChecker patch "
-                "samples). Not updating color_correction in YAML.",
-                file=sys.stderr,
-            )
-        else:
-            from substrata.initializer import set_project_yaml_keys
-
-            init.color_correction = cc.color_correction
-            yaml_path = init.yaml_path or os.path.join(init.path or cwd, f"{init.id}.yaml")
-            if os.path.isfile(yaml_path):
-                # Only this key changes: comments and relative paths are kept.
-                # The fit's quality is recorded with it (read by nothing; the
-                # initializer uses matrix and offset only).
-                fs = cc.fit_stats or {}
-                entry = dict(init.color_correction)
-                if fs:
-                    entry.update(
-                        fit_rmse=round(float(fs["rmse"]), 3),
-                        fit_patches=f"{fs['n_patches_fit']}/{fs['n_patches']}",
-                        fit_space=str(fs["space"]),
-                    )
-                set_project_yaml_keys(yaml_path, {"color_correction": entry})
-            else:
-                init.save_config_to_yaml(yaml_path)
-            print(f"Saved colour correction to YAML: {yaml_path}")
-            if cc.fit_stats:
-                print(f"  fit RMSE {cc.fit_stats['rmse']:.2f} RGB units on "
-                      f"{cc.fit_stats['n_patches_fit']}/{cc.fit_stats['n_patches']} "
-                      f"patches ({cc.fit_stats['space']})")
+    if not args.save_yaml:
+        return
+    entry = cal.yaml_entry()
+    if entry is None:
+        print("Warning: no colour correction fitted (too few usable patches); the YAML is unchanged.",
+              file=sys.stderr)
+        return
+    yaml_path = init.yaml_path or os.path.join(init.path or cwd, f"{init.id}.yaml")
+    if os.path.isfile(yaml_path):
+        # only this key changes: comments and relative paths are kept
+        set_project_yaml_keys(yaml_path, {"color_correction": entry})
     else:
-        print("Not saving the colour correction (--no-save-yaml)")
+        init.color_correction = cal.correction
+        init.save_config_to_yaml(yaml_path)
+    print(f"Saved colour correction to YAML: {yaml_path}")
 
 
 def handle_views(args):
@@ -6930,89 +6859,44 @@ def build_parser() -> argparse.ArgumentParser:
     p_colors = subparsers.add_parser(
         "colors",
         help=(
-            "Run ColorCalibrations from project markers, save a QC PDF and store "
-            "the affine colour correction in the project YAML (no PLY is written)."
+            "Colour calibration from the plot's ColorChecker cards, read from the full-resolution PLY: "
+            "a QC PDF and the colour correction in the project YAML (no PLY is written)."
         ),
     )
     p_colors.add_argument(
-        "--input",
-        "--ply",
-        dest="input",
-        type=str,
-        default=None,
-        help=(
-            "Explicit PLY path (overrides YAML). Always loaded in full (never stream-decimated)."
-        ),
+        "--input", "--ply", dest="input", type=str, default=None,
+        help="PLY to read the cards from (default: the project's full-resolution PLY; stratified is fastest, "
+             "another PLY is scanned once).",
     )
     p_colors.add_argument(
-        "--markers",
-        dest="markers",
-        type=str,
-        default=None,
-        help="Optional markers CSV path (overrides initializer / YAML).",
+        "--markers", dest="markers", type=str, default=None,
+        help="Markers CSV with the card targets (default: the project's markers).",
     )
     p_colors.add_argument(
-        "--output-pdf",
-        "--output_pdf",
-        dest="output_pdf",
-        type=str,
-        default=None,
-        help="Output PDF path (default: <project_id>_colorcal.pdf in project folder).",
+        "--output-pdf", "--output_pdf", dest="output_pdf", type=str, default=None,
+        help="Output PDF path (default: <project_id>_colorcal.pdf in the project folder).",
     )
     p_colors.add_argument(
-        "-n",
-        "--points",
-        dest="points",
-        type=int,
-        default=None,
-        help=(
-            "Stream-sample at most N vertices from the default YAML PLY only (.ply). "
-            "Ignored when --input/--ply is set."
-        ),
+        "--model", dest="model", choices=["srgb_affine", "linear_affine", "linear_diagonal"],
+        default=settings.COLOR_CALIBRATION_MODEL,
+        help="Correction model (default: %(default)s). The PDF compares all of them.",
     )
     p_colors.add_argument(
-        "-s",
-        "--save-yaml",
-        "--save_yaml",
-        dest="save_yaml",
-        action="store_true",
-        default=True,
-        help=(
-            "Write the affine color_correction (matrix + offset) into the project "
-            "YAML (the default; kept for compatibility)."
-        ),
+        "--exclude-card", dest="exclude", action="append", default=None, metavar="CARD",
+        help="Leave a card out: its 0-based index or name in settings.RGL_COLOR_CALIBRATIONS (e.g. "
+             "top-left). Repeatable.",
     )
     p_colors.add_argument(
-        "--no-save-yaml",
-        "--no_save_yaml",
-        dest="save_yaml",
-        action="store_false",
+        "--no-refine", dest="refine", action="store_false",
+        help="Do not refine the patch grid's position on each card.",
+    )
+    p_colors.add_argument(
+        "--no-preview", dest="preview", action="store_false",
+        help="Leave the before/after preview of the plot out of the PDF.",
+    )
+    p_colors.add_argument(
+        "--no-save-yaml", "--no_save_yaml", dest="save_yaml", action="store_false",
         help="Only write the QC PDF; leave the project YAML unchanged.",
-    )
-    p_colors.add_argument(
-        "--exclude-index",
-        "--exclude-card",
-        dest="exclude_indices",
-        action="append",
-        type=int,
-        default=None,
-        metavar="N",
-        help=(
-            "0-based ColorChecker card index to omit from medians, fit, and PDF card "
-            "pages (repeatable). Same order as settings.RGL_COLOR_CALIBRATIONS."
-        ),
-    )
-    p_colors.add_argument(
-        "--exclude-name",
-        dest="exclude_names",
-        action="append",
-        type=str,
-        default=None,
-        metavar="NAME",
-        help=(
-            "Exclude a card by its name (optional 5th column per row in "
-            "RGL_COLOR_CALIBRATIONS, e.g. top-left). Repeatable."
-        ),
     )
     p_colors.add_argument(
         "--local",

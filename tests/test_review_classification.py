@@ -432,52 +432,6 @@ class TestFeatureCacheConsistency(unittest.TestCase):
         np.testing.assert_array_equal(first, again)
 
 
-class TestColourOutliers(unittest.TestCase):
-    """M9: flagged card values are left out of the per-patch median."""
-
-    def setUp(self):
-        import test_color_calibration as tcc
-
-        self.cc = tcc._load_color_calibration()
-
-    def _calibrations(self, values):
-        """``values[card][patch]`` (0-255 grey levels) measured on each card."""
-        defs = [(f"p{j}", 0, 0, 10 * j, 10 * j, 10 * j) for j in range(len(values[0]))]
-
-        class Card:
-            def __init__(self, vals):
-                self.vals, self.patch_results, self.name = vals, [], None
-
-            def has_all_corners(self):
-                return True
-
-            def sample_patches(self, pcd, patch_definitions, **kw):
-                self.patch_results = [{"median_rgb_0_1": np.full(3, v / 255.0)}
-                                      for v in self.vals]
-
-        obj = self.cc.ColorCalibrations([], patch_definitions=defs)
-        obj.data = [Card(v) for v in values]
-        obj._excluded_card_indices = frozenset()
-        obj.sample_point_cloud(object())
-        return obj
-
-    def test_outlier_card_dropped_from_median(self):
-        n = 6
-        base = [10.0 * j for j in range(n)]
-        cards = [list(base), [v + 2 for v in base], [v + 1 for v in base]]
-        cards[2][3] = 200.0  # one card's patch 3 is far off
-        obj = self._calibrations(cards)
-        self.assertTrue(obj.outlier_mask[2, 3])
-        self.assertEqual(int(obj.outlier_mask.sum()), 1)
-        # median of the two unflagged cards (30, 32), not of all three (32)
-        np.testing.assert_allclose(obj.median_rgb_255_per_patch[3], 31.0)
-        self.assertTrue(obj.patch_fit_mask.all())
-        obj.compute_color_correction()
-        self.assertEqual(obj.fit_stats["n_patches_fit"], n)
-        self.assertGreaterEqual(obj.fit_stats["rmse"], 0.0)
-        self.assertEqual(obj.fit_stats["space"], "sRGB 0-255")
-
-
 class TestFireFishDepth(unittest.TestCase):
     """M4: --target-depth is a depth below the surface, whatever its sign."""
 
@@ -573,77 +527,11 @@ class TestCommandLine(unittest.TestCase):
             self.assertEqual(getattr(p.parse_args(argv), dest), value, argv)
         sub = next(a for a in p._actions if a.__class__.__name__ == "_SubParsersAction")
         for name, shown, hidden in (("train", "--min-conf", "--min_conf"),
-                                    ("colors", "--save-yaml", "--save_yaml"),
+                                    ("colors", "--no-save-yaml", "--no_save_yaml"),
                                     ("orient", "--north-up", "--north_up")):
             text = sub.choices[name].format_help()
             self.assertIn(shown, text)
             self.assertNotIn(hidden, text)
-
-    def test_colors_puts_cloud_and_markers_in_the_world_frame(self):
-        # M2 / M3: the sampling radii are metres, so both go to the world frame
-        world = np.diag([0.01, 0.01, 0.01, 1.0])
-        calls = []
-
-        class Init:
-            def __init__(self, path=None, local=False):
-                self.world_transform = world
-                self.markers_filepath = "m.csv"
-                self.ply_filepath = "c.ply"
-                self.markers = None
-                self.pcd = None
-                self.path, self.id, self.yaml_path = path, "plot", None
-
-            def initialize(self, **kw):
-                self.pcd = Thing("init.pcd")
-                self.markers = Thing("init.markers")
-
-        class Thing:
-            def __init__(self, name, *a, **k):
-                self.name = name
-
-            def apply_transform(self, m):
-                calls.append((self.name, "apply_transform", np.asarray(m)))
-
-            def transform_coords(self, m):
-                calls.append((self.name, "transform_coords", np.asarray(m)))
-
-        got = {}
-
-        class CC:
-            def __init__(self, **kw):
-                got.update(kw)
-                self.color_correction = None
-                self.fit_stats = None
-
-            def save_pdf(self, filepath=None):
-                pass
-
-        init_mod = types.SimpleNamespace(ProjectInitializer=Init)
-        cc_mod = types.SimpleNamespace(ColorCalibrations=CC)
-        with mock.patch.dict(sys.modules, {"substrata.initializer": init_mod,
-                                           "substrata.color_calibration": cc_mod}), \
-                mock.patch.object(self.cli, "PointCloud",
-                                  lambda path, max_points=None: Thing("cloud")), \
-                mock.patch.object(self.cli, "Annotations",
-                                  lambda path, **k: Thing("markers")), \
-                tempfile.TemporaryDirectory() as d, mock.patch("os.getcwd", lambda: d):
-            base = dict(input=None, markers=None, output_pdf=os.path.join(d, "o.pdf"),
-                        save_yaml=False, exclude_indices=None, exclude_names=None,
-                        local=False)
-            # -n: streamed cloud + markers CSV, both from the model frame
-            self.cli.handle_colors(types.SimpleNamespace(points=1000, **base))
-            self.assertEqual([(n, m) for n, m, _w in calls],
-                             [("cloud", "apply_transform"), ("markers", "apply_transform")])
-            self.assertTrue(all(np.allclose(w, world) for *_x, w in calls))
-            self.assertEqual((got["pcd"].name, got["target_data"].name),
-                             ("cloud", "markers"))
-            # no -n but --markers: the project cloud is already in the world frame
-            calls.clear()
-            self.cli.handle_colors(types.SimpleNamespace(
-                points=None, **dict(base, markers="other.csv")))
-            self.assertEqual([(n, m) for n, m, _w in calls],
-                             [("markers", "apply_transform")])
-            self.assertEqual(got["pcd"].name, "init.pcd")
 
     def test_label_agreement_maps_labels(self):
         # L5: existing labels are mapped to the classifier's classes first
