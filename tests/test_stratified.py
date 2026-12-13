@@ -8,9 +8,12 @@ conda environment.
 # Standard Library
 import importlib
 import os
+import re
 import shutil
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 # Third-party
 import numpy as np
@@ -19,6 +22,25 @@ try:  # Heavy deps (open3d, cv2, …) are only present in the conda env.
     st = importlib.import_module("substrata.stratified")
 except Exception:  # noqa: BLE001 - any import failure -> skip the module.
     st = None
+
+# The real modules the neighbourhood reads and scale-bar figures import lazily, kept
+# from collection time: other test modules leave stubs of them in sys.modules.
+_REAL = {}
+if st is not None:
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        for _name in ("substrata.pointclouds", "substrata.ortho",
+                      "substrata.visualizations.reports"):
+            _REAL[_name] = importlib.import_module(_name)
+    except Exception:  # noqa: BLE001
+        _REAL = {}
+
+
+def _real_modules():
+    """``sys.modules`` with the real modules of ``_REAL`` for the duration."""
+    return mock.patch.dict(sys.modules, _REAL)
 
 N = 300_000
 
@@ -118,6 +140,134 @@ class TestStratifiedPly(unittest.TestCase):
         v = f"V{lp.header.record_size}"
         self.assertEqual(len(got), len(expect))
         self.assertTrue((np.sort(got.view(v)) == np.sort(expect.view(v))).all())
+
+    @unittest.skipUnless(_REAL, "requires matplotlib and the substrata modules")
+    def test_subsample_by_radius_matches_bruteforce(self):
+        with _real_modules():
+            self._subsample_by_radius()
+
+    def _subsample_by_radius(self):
+        lp = st.StratifiedPly(self.copy)
+        xyz = st.ply_xyz(self.orig)
+        rgb = st.ply_rgb(self.orig)
+        c, r = xyz[1234], 0.6
+
+        def key(p):  # rows in a comparable order
+            return p[np.lexsort(p.T[::-1])]
+
+        for cylinder in (False, True):
+            d = xyz[:, :2] - c[:2] if cylinder else xyz - c
+            inside = (d ** 2).sum(1) <= r * r
+            inside[1234] = False  # the query point itself is left out
+            got = lp.subsample_pointcloud_by_radius(c, r, cylinder=cylinder)
+            self.assertEqual(len(got.points), inside.sum())
+            np.testing.assert_array_equal(key(got.points), key(xyz[inside]))
+            np.testing.assert_allclose(
+                key(np.c_[got.points, got.colors])[:, 3:],
+                key(np.c_[xyz[inside], rgb[inside] / 255.0])[:, 3:])
+            self.assertEqual(got.normals.shape, (inside.sum(), 3))
+        kept = lp.subsample_pointcloud_by_radius(c, r, exclude_query_point=False)
+        self.assertTrue((kept.points == c).all(1).any())
+
+    @unittest.skipUnless(_REAL, "requires matplotlib and the substrata modules")
+    def test_scalebars_pdf_from_stratified(self):
+        with _real_modules():
+            self._scalebars_pdf()
+
+    def _scalebars_pdf(self):
+        from types import SimpleNamespace
+
+        import matplotlib.pyplot as plt
+
+        reports = _REAL["substrata.visualizations.reports"]
+        lp = st.StratifiedPly(self.copy)
+        xyz = st.ply_xyz(self.orig)
+        a, b = xyz[10], xyz[20]
+        # a located bar as Scalebars holds it (other test modules stub
+        # substrata.annotations)
+        bar = SimpleNamespace(target1_label="a", target2_label="b", target1_coords=a,
+                              target2_coords=b, length=0.4)
+        sb = SimpleNamespace(data=[bar], scalebars=1, scalefactor=1.0, var=0.0,
+                             sterr=0.0)
+        # one figure: the image follows the point density, embedded unresampled
+        target = lp.subsample_pointcloud_by_radius(a, 2.0)  # ~19k points
+        fig = reports._scalebar_target_figure(target, a)
+        im = fig.axes[0].images[0]
+        self.assertEqual(im.get_interpolation(), "none")
+        pixels = np.prod(im.get_array().shape[:2])
+        self.assertTrue(len(target.points) / 8 < pixels < len(target.points), pixels)
+        plt.close(fig)
+        # the PDF: a summary page and one page per target, figures closed
+        out = os.path.join(self.dir, "scalebars.pdf")
+        open_before = len(plt.get_fignums())
+        reports.save_scalebars_pdf(sb, lp, out)
+        with open(out, "rb") as f:
+            self.assertEqual(len(re.findall(rb"/Type\s*/Page(?![a-z])", f.read())), 3)
+        self.assertEqual(len(plt.get_fignums()), open_before)
+
+    @unittest.skipUnless(_REAL, "requires matplotlib and the substrata modules")
+    def test_scalebar_views_in_metres_and_world_frame(self):
+        with _real_modules():
+            self._scalebar_views()
+
+    def _scalebar_views(self):
+        from types import SimpleNamespace
+
+        import matplotlib.pyplot as plt
+
+        reports = _REAL["substrata.visualizations.reports"]
+        SimplePointCloud = _REAL["substrata.pointclouds"].SimplePointCloud
+        # A flat world plot (red increasing along world x) stored in an original
+        # frame at 0.5 m per unit and turned 90 deg about x: there it stands on
+        # edge, so a view down the original z sees a line.
+        rng = np.random.default_rng(0)
+        world = np.c_[rng.uniform(-1, 1, (40_000, 2)), rng.normal(0, 1e-3, 40_000)]
+        rx = np.array([[1.0, 0, 0], [0, 0, -1], [0, 1, 0]])  # 90 deg about x
+        W = np.eye(4)
+        W[:3, :3], W[:3, 3] = 0.5 * rx, [10.0, -3.0, 2.0]
+        orig = (world - W[:3, 3]) @ np.linalg.inv(W[:3, :3]).T
+        colors = np.c_[(world[:, 0] + 1) / 2, np.full((len(world), 2), 0.5)]
+        c = (np.zeros(3) - W[:3, 3]) @ np.linalg.inv(W[:3, :3]).T  # world origin
+
+        class Cloud:  # records the radii asked for
+            radii = []
+
+            def subsample_pointcloud_by_radius(self, coords, radius):
+                self.radii.append(radius)
+                keep = np.linalg.norm(orig - coords, axis=1) <= radius
+                return SimplePointCloud(orig[keep], colors[keep])
+
+        bar = SimpleNamespace(target1_label="a", target2_label="b", target1_coords=c,
+                              target2_coords=c, length=0.2)
+        sb = SimpleNamespace(data=[bar], scalebars=1, scalefactor=0.5, var=0.0,
+                             sterr=0.0)  # (metres per unit)
+        cloud = Cloud()
+
+        def image(**kwargs):
+            figs = reports.scalebar_figures(sb, cloud, **kwargs)
+            try:
+                return np.asarray(figs[0].axes[0].images[0].get_array()), \
+                    figs[0].axes[0].get_title()
+            finally:
+                for f in figs:
+                    plt.close(f)
+
+        # the radius is in metres, whatever the bar's length
+        img, title = image(transform=W, radius_m=0.5)
+        self.assertEqual(cloud.radii, [1.0, 1.0])  # 0.5 m / (0.5 m per unit)
+        self.assertIn("100 cm across", title)
+        cloud.radii.clear()
+        image()
+        default = reports.settings.SCALEBAR_VIEW_RADIUS_M
+        self.assertAlmostEqual(cloud.radii[0], default / 0.5)
+        # with the transform: face-on, world x to the right
+        h, w = img.shape[:2]
+        self.assertLess(max(h, w) / min(h, w), 1.3)
+        red = np.where((img < 255).any(-1), img[..., 0].astype(float), np.nan)
+        self.assertLess(np.nanmean(red[:, : w // 3]) + 60, np.nanmean(red[:, -w // 3:]))
+        # without: down the original z, the plot on edge
+        img, _ = image(radius_m=0.5)
+        self.assertGreater(max(img.shape[:2]) / min(img.shape[:2]), 5)
 
     def test_summary(self):
         text = st.StratifiedPly(self.copy).summary()

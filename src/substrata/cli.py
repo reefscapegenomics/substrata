@@ -618,23 +618,32 @@ def _baseline_status(init) -> str:
 def handle_scalebars(args):
     """Generate a scalebar QC PDF from a point cloud and marker annotations.
 
-    Loads the PLY (optionally stream-decimated to --points) and the markers
-    CSV, builds Scalebars from the RGL target definitions, and writes a PDF.
-    With --save-yaml the computed scale factor is persisted to the project
-    YAML.
+    Reads the PLY and the markers CSV, builds Scalebars from the RGL target
+    definitions, and writes a PDF. The figures are read at full resolution from
+    a stratified PLY (the project's full-resolution PLY when stratified, or
+    --input), only around each target; any other PLY is loaded, stream-decimated
+    to --points. With --save-yaml the computed scale factor is persisted to the
+    project YAML.
 
     Args:
         args: Parsed CLI arguments.
     """
     # Use initializer to infer defaults from CWD when not provided
     from substrata.initializer import ProjectInitializer
+    from substrata.stratified import StratifiedPly, is_stratified
 
     base, cwd = _cwd_base()
     init = ProjectInitializer(path=cwd, local=getattr(args, "local", False))
 
-    # 1) resolve inputs (the PLY only feeds the figures, so prefer the
-    #    decimated <id>_dec50M.ply when present)
-    pcd_path = args.input or init.ply_filepath
+    # 1) resolve inputs (the PLY only feeds the figures: the stratified
+    #    full-resolution PLY when there is one, else the decimated
+    #    <id>_dec50M.ply when present)
+    if args.input:
+        pcd_path = args.input
+    elif init.ply_stratified:
+        pcd_path = init.ply_full_path
+    else:
+        pcd_path = init.ply_filepath
     if not pcd_path:
         raise SystemExit(
             "No input PLY found. Provide --input/--ply or ensure initializer finds a PLY in CWD."
@@ -646,8 +655,16 @@ def handle_scalebars(args):
             "No markers file found. Provide --markers or ensure initializer finds a markers CSV in CWD."
         )
 
-    # 2) load PCD (optionally streaming-decimate on load)
-    pcd = PointCloud(pcd_path, max_points=args.points)
+    # 2) the cloud: a stratified PLY is read around each target at full
+    #    resolution; any other is loaded (optionally stream-decimated)
+    if is_stratified(pcd_path):
+        print("Reading the targets at full resolution from "
+              f"{os.path.basename(pcd_path)}")
+        pcd = StratifiedPly(pcd_path)
+    else:
+        print(f"Loading {os.path.basename(pcd_path)} (not stratified; "
+              "`substrata stratify` for full-resolution figures)")
+        pcd = PointCloud(pcd_path, max_points=args.points)
 
     # 3) load markers as annotations
     anns = Annotations()
@@ -658,7 +675,9 @@ def handle_scalebars(args):
 
     # 5) save PDF
     output_pdf = args.output_pdf or _get_output_filepath(init, "scalebars.pdf")
-    sb.save_pdf(pcd, filepath=output_pdf)
+    # (views down the world's z when the project is oriented; the markers and
+    #  the PLY are in the original frame)
+    sb.save_pdf(pcd, filepath=output_pdf, transform=init.world_transform)
 
     # 6) optionally persist scale factor to YAML
     if getattr(args, "save_yaml", False):
@@ -6528,7 +6547,8 @@ def build_parser() -> argparse.ArgumentParser:
         dest="points",
         type=int,
         default=50000000,
-        help="Optional max points to stream-load PLY (decimation on load).",
+        help="Max points to stream-load a PLY that is not stratified (decimation on "
+             "load). A stratified PLY is read at full resolution around each target.",
     )
     p_sb.add_argument(
         "-s",

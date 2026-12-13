@@ -131,7 +131,9 @@ substrata head --input pointcloud.ply -n 10
 
 ## Visual assessment of scalebars
 
-Generate a scalebar PDF from a point cloud and marker annotations. Optionally save the computed scale factor to YAML. By default the project's point cloud is used: `<id>_dec50M.ply` when present, otherwise `<id>.ply` (or the `ply:` entry of the project YAML). The point cloud is only used for the figures; the scale factor comes from the marker coordinates.
+Generate a scalebar PDF from a point cloud and marker annotations. Optionally save the computed scale factor to YAML. The point cloud is only used for the figures; the scale factor comes from the marker coordinates. Each figure is a top-down view of the cloud within 15 cm of a target (`settings.SCALEBAR_VIEW_RADIUS_M`, the same for every bar; converted to the cloud's units with the scale bars' own scale factor), with the target ringed in red. The views look straight down the project's world frame (its `world_transform`; world x to the right), so they are top-down also when the model was built tilted; without a `world_transform` they look down the PLY's own z.
+
+When the project's full-resolution `<id>.ply` is stratified (`substrata stratify`), the figures are read from it at full resolution, only around each target (a few seconds per plot; nothing else is loaded, and `--points` does not apply). Otherwise the project's point cloud is loaded, stream-decimated to `--points`: `<id>_dec50M.ply` when present, otherwise `<id>.ply` (or the `ply:` entry of the project YAML). `--input` takes either kind. The pixel size of each figure follows the point density, and the images are embedded in the PDF unresampled.
 
 Usage: `substrata scalebars [--input PLY] [--markers CSV] [--output-pdf PDF] [--points N] [--save-yaml]`
 
@@ -145,7 +147,7 @@ substrata scalebars --input cur_sna_20m_20200303_dec50M.ply --markers cur_sna_20
 # Save scale factor to YAML
 substrata scalebars --save-yaml
 
-# Limit points loaded (stream decimation)
+# Limit points loaded from a PLY that is not stratified (stream decimation)
 substrata scalebars --points 10000000
 ```
 

@@ -11,6 +11,7 @@ box plots and per-annotation pages of the stored measurements
 """
 
 # Standard Library
+import itertools
 import os
 from io import BytesIO
 from typing import Any, Dict, List, Optional
@@ -29,7 +30,6 @@ from substrata.fileio import imread as _imread
 from substrata.imagecrops import encode_to_png_buffer, get_crop_img
 from substrata.logging import logger
 from substrata.visualizations._common import _draw_placeholder
-from substrata.visualizations.clouds import plot_2d
 from substrata.visualizations.photos import get_crop_img_from_masks
 
 
@@ -950,65 +950,165 @@ def _scalebar_summary(scalebars):
     )
 
 
-def scalebar_figures(scalebars, pcd):
+def _density_pixel_width(points, points_per_pixel=3.0, max_pixels=4_000_000):
+    """Top-down image width (pixels) at which the points fill the image.
+
+    The pixel size follows the point density: about ``points_per_pixel`` points
+    per pixel over the part of the bounding box the points cover (estimated on a
+    coarse grid), so a full-resolution cloud gives a fine, gap-free image and a
+    decimated one a coarser image instead of scattered dots.
+    """
+    xy = np.asarray(points, dtype=float)[:, :2]
+    n = len(xy)
+    if n < 2:
+        return 64
+    ext = np.maximum(np.ptp(xy, axis=0), 1e-9)
+    g = int(np.clip(np.sqrt(n / 20.0), 8, 64))
+    cells = np.minimum(((xy - xy.min(0)) / ext * g).astype(int), g - 1)
+    covered = len(np.unique(cells[:, 0] * g + cells[:, 1])) / (g * g)
+    pixels = np.clip(n / points_per_pixel / covered, 64 * 64, max_pixels)
+    return max(64, int(np.sqrt(pixels * ext[0] / ext[1])))
+
+
+def _scalebar_target_figure(target, coords, title=None, width=4, height=4,
+                            view_matrix=None):
+    """Top-down view of the cloud around a scale-bar target, at the cloud's resolution.
+
+    The pixel size follows the point density (:func:`_density_pixel_width`), and
+    the image is embedded in a PDF unresampled; the target is a red ring drawn
+    over it (the points under it stay visible).
+
+    Args:
+        target: The neighbourhood (``points``, ``colors``), e.g. from
+            ``subsample_pointcloud_by_radius``.
+        coords: (3,) target position.
+        title: Axes title.
+        width: Figure width in inches.
+        height: Figure height in inches.
+        view_matrix: 3x3 rotation from the cloud's frame to the view (rows: image
+            right, image up, towards the viewer); default the identity (looking
+            down the cloud's z).
+
+    Returns:
+        matplotlib.figure.Figure
+    """
+    from matplotlib.patches import Circle
+    from substrata.ortho import OrthoMap
+
+    fig = plt.figure(figsize=(width, height))
+    ax = fig.add_subplot(111)
+    ax.axis("off")
+    if title is not None:
+        ax.set_title(title, fontsize=9)
+    if len(np.asarray(target.points)) < 2:
+        ax.text(0.5, 0.5, "no points", ha="center", va="center", transform=ax.transAxes)
+        return fig
+    rot = np.eye(3) if view_matrix is None else np.asarray(view_matrix, dtype=float)
+    width_px = _density_pixel_width(np.asarray(target.points, dtype=float) @ rot.T)
+    om = OrthoMap(target, view_matrix=rot, pixel_width=width_px)
+    ax.imshow(om.image, interpolation="none")  # 'none': not resampled in a PDF
+    u, v = om.project(np.asarray(coords, dtype=float)) - 0.5  # imshow: pixel centres
+    ring = 0.04 * max(om.width, om.height)
+    ax.add_patch(Circle((u, v), ring, fill=False, ec="red", lw=1.2))
+    ax.plot([u], [v], "+", color="red", ms=4, mew=0.8)
+    ax.set_xlim(-0.5, om.width - 0.5)
+    ax.set_ylim(om.height - 0.5, -0.5)
+    return fig
+
+
+def scalebar_figures(scalebars, pcd, transform=None, radius_m=None):
     """Two top-down figures (one per target) for each located scale bar.
+
+    Each shows the cloud within ``radius_m`` metres of the target
+    (:func:`_scalebar_target_figure`). Metres are turned into the targets' units
+    with the scale bars' own scale factor (metres per unit of the frame the
+    targets, and so the cloud, are in).
 
     Args:
         scalebars: :class:`~substrata.annotations.Scalebars`.
-        pcd: The point cloud the targets were located in.
+        pcd: The point cloud the targets were located in: anything with
+            ``subsample_pointcloud_by_radius``, e.g. a ``PointCloud`` or a
+            :class:`~substrata.stratified.StratifiedPly` (read at full
+            resolution).
+        transform: 4x4 transform from the cloud's frame to the world frame (e.g.
+            the project's ``world_transform`` for a cloud in the original frame):
+            the views then look down the world's z, with world x to the right.
+            Default: down the cloud's own z.
+        radius_m: Metres shown around each target (default
+            ``settings.SCALEBAR_VIEW_RADIUS_M``).
 
     Returns:
         list: matplotlib figures.
     """
-    figs = []
+    return list(_iter_scalebar_figures(scalebars, pcd, transform, radius_m))
+
+
+def _iter_scalebar_figures(scalebars, pcd, transform=None, radius_m=None):
+    """The figures of :func:`scalebar_figures`, one at a time."""
+    from substrata.frames import rotation_part
+
+    radius_m = float(settings.SCALEBAR_VIEW_RADIUS_M if radius_m is None else radius_m)
+    metres_per_unit = scalebars.scalefactor or 1.0  # (unknown: the cloud in metres)
+    radius = radius_m / metres_per_unit
+    view_matrix = None
+    if transform is not None:
+        view_matrix = rotation_part(transform)
+        if view_matrix is None:
+            logger.warning("Scale-bar figures: the transform has no rotation (singular "
+                           "or a reflection); looking down the cloud's z")
+    across = f"{2 * radius_m * 100:.0f} cm across"
     for scalebar in scalebars.data:
         if scalebar.target1_coords is None or scalebar.target2_coords is None:
             continue
-        radius = float(scalebar.length) * 5
         for label, coords in (
             (scalebar.target1_label, scalebar.target1_coords),
             (scalebar.target2_label, scalebar.target2_coords),
         ):
             target = pcd.subsample_pointcloud_by_radius(coords, radius)
-            figs.append(plot_2d(
-                target, width=4, height=4, highlight_coords=coords,
-                title=label + "\n" + str(coords),
-            ))
-    return figs
+            yield _scalebar_target_figure(
+                target, coords, title=f"{label} ({across})\n{coords}",
+                view_matrix=view_matrix,
+            )
 
 
-def show_scalebars(scalebars, pcd):
-    """Print the scale-bar summary and show the target figures (``Scalebars.show``)."""
+def show_scalebars(scalebars, pcd, transform=None, radius_m=None):
+    """Print the scale-bar summary and show the target figures (``Scalebars.show``).
+
+    See :func:`scalebar_figures` for the arguments.
+    """
     if scalebars.scalebars is None:
         return []
     print(_scalebar_summary(scalebars))
-    figs = scalebar_figures(scalebars, pcd)
+    figs = scalebar_figures(scalebars, pcd, transform, radius_m)
     for fig in figs:
         fig.show()
     return figs
 
 
-def save_scalebars_pdf(scalebars, pcd, filepath=None):
+def save_scalebars_pdf(scalebars, pcd, filepath=None, transform=None, radius_m=None):
     """Save the scale-bar summary and target figures to a PDF (``Scalebars.save_pdf``).
 
     Each figure is closed once saved (none is shown, e.g. in a notebook); the
     matplotlib backend is left as it is. Default path:
-    ``<cloud base>_scalebars.pdf``.
+    ``<cloud base>_scalebars.pdf``. See :func:`scalebar_figures` for
+    ``transform`` and ``radius_m``.
     """
     if scalebars.scalebars is None:
         return
     from matplotlib.backends.backend_pdf import PdfPages
 
     if filepath is None:
-        filepath = f"{os.path.splitext(pcd.filepath)[0]}_scalebars.pdf"
+        src = getattr(pcd, "filepath", None) or pcd.path  # PointCloud / StratifiedPly
+        filepath = f"{os.path.splitext(src)[0]}_scalebars.pdf"
     with PdfPages(filepath) as pdf:
-        figs = [plot_text(_scalebar_summary(scalebars))]
-        try:
-            figs += scalebar_figures(scalebars, pcd)
-            for fig in figs:
+        figs = itertools.chain(
+            [plot_text(_scalebar_summary(scalebars))],
+            _iter_scalebar_figures(scalebars, pcd, transform, radius_m),
+        )
+        for fig in figs:  # one open at a time
+            try:
                 pdf.savefig(fig)
-        finally:
-            for fig in figs:
+            finally:
                 plt.close(fig)
 
 

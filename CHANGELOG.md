@@ -5,6 +5,25 @@ checks it at start-up.
 
 ## 0.2.0.dev2 (unreleased)
 
+### 14 December 2026: scale-bar figures from the full-resolution cloud
+
+- **Reading.** `substrata scalebars` reads its figures from the project's stratified full-resolution PLY, only
+  around each target, when there is one; other PLYs are loaded as before (`--points`). On a 580 M-point Samoa plot
+  the PDF took 7 s instead of 25 s, with about 12 times the points per target.
+- **Figures.** The pixel size follows the point density (about 3 points per pixel) instead of a fixed minimum of
+  200 k pixels, which left a decimated neighbourhood as scattered dots. The images are embedded in the PDF
+  unresampled (they were rasterised at 100 dpi). The target is a red ring instead of a filled dot that hid it.
+- **View size.** Every target is shown within 15 cm (`settings.SCALEBAR_VIEW_RADIUS_M`, `radius_m=`), converted
+  to the cloud's units with the scale bars' scale factor. It was 5 × the bar's length in model units, so the zoom
+  changed with the bar and with the model's scale (on the Samoa plot 7.5–53 cm; 5 m for a 0.5 m bar in metres).
+- **View direction.** The views look down the project's world z, world x to the right (`transform=`, the
+  `world_transform` in the CLI); they looked down the PLY's own z, which is oblique or sideways when the model was
+  built tilted.
+- **API.** `StratifiedPly.subsample_pointcloud_by_radius` (as `PointCloud`'s, full resolution), so a
+  `StratifiedPly` can be passed to `Scalebars.save_pdf` / `show`, which also take `transform` and `radius_m`.
+  `frames.rotation_part` (the rotation of a similarity transform). `save_scalebars_pdf` saves and closes the
+  figures one at a time.
+
 ### 11 December 2026: colour calibration from the full-resolution cloud
 
 `substrata colors` / `color_calibration` was rewritten; the old method was not used in any publication or workflow,

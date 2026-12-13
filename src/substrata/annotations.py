@@ -3434,35 +3434,49 @@ class Scalebars:
 
     calc_scalefactor = calc_scale_factor  # deprecated alias (renamed 2026-11-25)
 
-    def _generate_scalebar_figs(self, pcd: Any) -> List[Any]:
+    def _generate_scalebar_figs(self, pcd: Any, **kwargs: Any) -> List[Any]:
         """Figures of each scale bar's targets.
 
         See :func:`substrata.visualizations.scalebar_figures`.
         """
         from substrata import visualizations  # lazy: figures only
 
-        return visualizations.scalebar_figures(self, pcd)
+        return visualizations.scalebar_figures(self, pcd, **kwargs)
 
-    def show(self, pcd: Any) -> List[Any]:
+    def show(
+        self, pcd: Any, transform: Optional[np.ndarray] = None,
+        radius_m: Optional[float] = None,
+    ) -> List[Any]:
         """Print the scale-bar summary and show the target figures.
 
         See :func:`substrata.visualizations.show_scalebars`.
+
+        Args:
+            pcd: The cloud the targets are in (``PointCloud`` or ``StratifiedPly``).
+            transform: 4x4 from the cloud's frame to the world frame, for views
+                looking down the world's z (default: down the cloud's z).
+            radius_m: Metres shown around each target (default
+                ``settings.SCALEBAR_VIEW_RADIUS_M``).
 
         Returns:
             List of matplotlib figure objects.
         """
         from substrata import visualizations  # lazy: figures only
 
-        return visualizations.show_scalebars(self, pcd)
+        return visualizations.show_scalebars(self, pcd, transform, radius_m)
 
-    def save_pdf(self, pcd: Any, filepath: Optional[str] = None) -> None:
+    def save_pdf(
+        self, pcd: Any, filepath: Optional[str] = None,
+        transform: Optional[np.ndarray] = None, radius_m: Optional[float] = None,
+    ) -> None:
         """Save the scalebar summary and figures as a PDF (does not display figures).
 
-        See :func:`substrata.visualizations.save_scalebars_pdf`.
+        See :func:`substrata.visualizations.save_scalebars_pdf`, and :meth:`show`
+        for ``transform`` and ``radius_m``.
         """
         from substrata import visualizations  # lazy: figures only
 
-        visualizations.save_scalebars_pdf(self, pcd, filepath)
+        visualizations.save_scalebars_pdf(self, pcd, filepath, transform, radius_m)
 
 
 class Scalebar(object):

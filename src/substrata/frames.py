@@ -10,7 +10,7 @@ from typing import Any, Optional
 
 import numpy as np
 
-__all__ = ["uniform_scale", "metres_per_unit"]
+__all__ = ["uniform_scale", "metres_per_unit", "rotation_part"]
 
 
 def uniform_scale(transform: Any) -> float:
@@ -61,3 +61,25 @@ def metres_per_unit(
         return None
     s = uniform_scale(world_transform)
     return s if s > 0 else None
+
+
+def rotation_part(transform: Any) -> Optional[np.ndarray]:
+    """The rotation of a (similarity) transform, without its scale.
+
+    The nearest rotation to the upper-left 3x3 block (polar decomposition), so
+    the exact rotation of a similarity transform and the closest one otherwise.
+    It maps directions in the transform's source frame to the target frame; its
+    rows are the target frame's axes in the source frame.
+
+    Args:
+        transform: A 4x4 (or 3x3) matrix or array-like (e.g. ``geom.Transform``).
+
+    Returns:
+        A 3x3 rotation (determinant +1), or None when the block is singular or
+        includes a reflection.
+    """
+    m = np.asarray(transform, dtype=float)[:3, :3]
+    u, s, vt = np.linalg.svd(m)
+    if not s.min() > 1e-12 * max(s.max(), 1e-300) or np.linalg.det(u @ vt) < 0:
+        return None
+    return u @ vt

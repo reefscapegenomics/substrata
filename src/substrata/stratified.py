@@ -606,6 +606,54 @@ class StratifiedPly:
             out.append(rec[((xyz >= lo) & (xyz <= hi)).all(1)])
         return np.concatenate(out) if out else np.empty(0, self.dtype)
 
+    def subsample_pointcloud_by_radius(
+        self,
+        coords: np.ndarray,
+        radius: float,
+        cylinder: bool = False,
+        exclude_query_point: bool = True,
+        rounds: Optional[int] = None,
+    ):
+        """The points within a radius of a coordinate, read at full resolution.
+
+        As :meth:`substrata.pointclouds.PointCloud.subsample_pointcloud_by_radius`
+        (the PLY's frame), so a ``StratifiedPly`` can stand in for a loaded cloud
+        where only neighbourhoods are read (e.g. ``Scalebars.save_pdf``). Only the
+        overlapping clusters are read.
+
+        Args:
+            coords: (3,) centre.
+            radius: Search radius (PLY units).
+            cylinder: Search a vertical cylinder (XY distance only) instead of a
+                sphere.
+            exclude_query_point: Leave out one point at exactly ``coords``.
+            rounds: Detail level (default all rounds: full resolution).
+
+        Returns:
+            :class:`~substrata.pointclouds.SimplePointCloud` with colours (0-1)
+            and normals when the PLY has them.
+        """
+        from substrata.pointclouds import SimplePointCloud  # lazy: open3d
+
+        c = np.asarray(coords, dtype=float).reshape(3)
+        r = float(radius)
+        lo, hi = c - r, c + r
+        if cylinder:
+            lo[2], hi[2] = -np.inf, np.inf
+        rec = self.query_box(lo, hi, rounds=rounds)
+        xyz = ply_xyz(rec)
+        d = xyz[:, :2] - c[:2] if cylinder else xyz - c
+        keep = np.einsum("ij,ij->i", d, d) <= r * r
+        if exclude_query_point:
+            same = np.flatnonzero(keep & (xyz == c).all(1))
+            if len(same):
+                keep[same[0]] = False
+        rec, xyz = rec[keep], xyz[keep]
+        colors = ply_rgb(rec) / 255.0  # (grey without colours)
+        normals = (np.stack([rec["nx"], rec["ny"], rec["nz"]], 1).astype(np.float64)
+                   if self.header.has("nx", "ny", "nz") else None)
+        return SimplePointCloud(xyz, colors, normals, np.repeat("empty", len(xyz)))
+
 
 # ---------------------------------------------------------------------------
 # Builder

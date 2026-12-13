@@ -365,6 +365,10 @@ PREDICTION_AGGREGATION = "weighted"
 IMAGE_POINTS_DEFAULT = 25  # points per image for image-only predict
 CROP_METADATA_VERSION = 1  # version of the JSON stored in a crop's EXIF
 
+# Scale-bar QC figures (`substrata scalebars`): metres of cloud shown around each
+# target (the same for every bar, so all pages share one zoom)
+SCALEBAR_VIEW_RADIUS_M = 0.15
+
 RGL_SCALEBARS = [
     ["target 3", "target 4", 0.500],
     ["target 5", "target 6", 0.500],  # w/ yellow ruler
