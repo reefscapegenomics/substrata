@@ -369,6 +369,28 @@ CROP_METADATA_VERSION = 1  # version of the JSON stored in a crop's EXIF
 # target (the same for every bar, so all pages share one zoom)
 SCALEBAR_VIEW_RADIUS_M = 0.15
 
+# Whole-plot overviews (`substrata views`, `ProjectInitializer.overview_pointcloud`):
+# points read from a stratified PLY (a prefix: the largest complete round that fits)
+OVERVIEW_POINTS = 20_000_000
+# `substrata multiview`: points read per plot, the page (inches, A4; turned to
+# landscape when the plots fit larger) and the resolution the orthoprojections are
+# rasterised at (pixels per inch on the page; coarser when the points are sparser)
+MULTIVIEW_POINTS = 5_000_000
+MULTIVIEW_PAGE_SIZE = (8.27, 11.69)
+MULTIVIEW_DPI = 300
+# Slope-plane fit (`measurements.slope_plane_fit`, `substrata multiview --slope`):
+# the plot's top surface is smoothed over this window (m; relief smaller than it,
+# corals and boulders, is left out) on an elevation model of this cell (m) before
+# its tilt relative to the slope plane is measured
+SLOPE_FIT_WINDOW_M = 2.0
+SLOPE_FIT_CELL_M = 0.25
+# ... and over this window (m) for the variation of its downslope direction (aspect
+# P90): wider, so that on gentle slopes metre-scale relief does not dominate it
+SLOPE_ASPECT_WINDOW_M = 5.0
+# Plot area (`measurements.footprint_dimensions`, `substrata multiview`): the cell (m)
+# whose occupied count gives the area
+FOOTPRINT_CELL_M = 0.25
+
 RGL_SCALEBARS = [
     ["target 3", "target 4", 0.500],
     ["target 5", "target 6", 0.500],  # w/ yellow ruler

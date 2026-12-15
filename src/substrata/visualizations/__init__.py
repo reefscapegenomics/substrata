@@ -39,8 +39,8 @@ from substrata.visualizations._common import (
     _compact_colorbar, _resolve_scene_axes, _symmetric_ticks,
 )
 from substrata.visualizations.clouds import (
-    plot, plot_2d, plot_2d_ortho, plot_compare, plot_views, plot_xy_pca, save_views_pdf,
-    show,
+    plot, plot_2d, plot_2d_ortho, plot_compare, plot_multiview, plot_views, plot_xy_pca,
+    save_views_pdf, show,
 )
 from substrata.visualizations.colorcards import (
     color_calibration_figures, plot_color_calibration_summary, plot_color_card, plot_color_preview,
@@ -92,7 +92,7 @@ __all__ = [
     "get_crop_img_from_masks", "plot", "plot_2d", "plot_2d_ortho", "plot_cam_residuals",
     "plot_camera_correspondence", "plot_color_calibration_summary", "plot_color_card",
     "plot_color_preview", "plot_compare",
-    "plot_depth_regression", "plot_measurements", "plot_pcd_context",
+    "plot_depth_regression", "plot_measurements", "plot_multiview", "plot_pcd_context",
     "plot_pcd_correspondence", "plot_text", "plot_views", "plot_xy_pca", "plt",
     "render_card_face", "render_gap_fraction", "render_gap_fraction_axes", "save_align_qc_pdf",
     "save_annotation_matches_to_pdf", "save_classifier_stats_pdf",

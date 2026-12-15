@@ -654,6 +654,49 @@ class StratifiedPly:
                    if self.header.has("nx", "ny", "nz") else None)
         return SimplePointCloud(xyz, colors, normals, np.repeat("empty", len(xyz)))
 
+    def sample_pointcloud(
+        self,
+        max_points: int,
+        transform: Optional[np.ndarray] = None,
+        normals: bool = False,
+    ):
+        """A uniform subsample of the whole cloud, read as a prefix.
+
+        The largest complete round that fits ``max_points``
+        (:meth:`prefix_for_budget`), so a whole-plot overview (e.g. the
+        orthoprojection of ``substrata views``) reads one contiguous block and
+        nothing else.
+
+        Args:
+            max_points: Point budget (at least the first round is read).
+            transform: Optional 4x4 applied to the positions (and normals), e.g.
+                the project's ``world_transform``.
+            normals: Also read the normals (when the PLY has them).
+
+        Returns:
+            :class:`~substrata.pointclouds.SimplePointCloud` with colours (0-1),
+            and ``filepath`` set to this PLY.
+        """
+        from substrata.pointclouds import (  # lazy: open3d
+            SimplePointCloud, transform_normals,
+        )
+
+        rec = self.read_prefix(self.prefix_for_budget(min(int(max_points), self.n)))
+        xyz = ply_xyz(rec)
+        nrm = None
+        if normals and self.header.has("nx", "ny", "nz"):
+            nrm = np.stack([rec["nx"], rec["ny"], rec["nz"]], 1).astype(np.float64)
+        colors = ply_rgb(rec) / 255.0
+        del rec
+        if transform is not None:
+            m = np.asarray(transform, dtype=float)
+            xyz = xyz @ m[:3, :3].T + m[:3, 3]
+            if nrm is not None:
+                nrm = transform_normals(nrm, m)
+        pcd = SimplePointCloud(xyz, colors, nrm)
+        pcd.filepath = self.path
+        return pcd
+
 
 # ---------------------------------------------------------------------------
 # Builder

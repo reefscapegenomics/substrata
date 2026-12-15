@@ -5,6 +5,42 @@ checks it at start-up.
 
 ## 0.2.0.dev2 (unreleased)
 
+### 16 December 2026: plot overviews from the stratified cloud; `substrata multiview`
+
+- **`substrata views`** reads a uniform subsample of the project's stratified full-resolution PLY (one prefix read,
+  `--points`, default 20 M: `settings.OVERVIEW_POINTS`) when there is one; other PLYs are loaded as before
+  (stream-decimated to `--points` when given). Cameras, markers and annotations are no longer loaded. On a
+  580 M-point Samoa plot: 5 s and 2.6 GB instead of 44 s and 8.2 GB.
+- **Orthoprojection** (`plot_views`, also in the views PDF of `substrata orient`): rasterised with `OrthoMap`
+  (vectorised; `plot_2d_ortho` looped over the points in Python), its pixel size following the point density
+  (about 3 points per pixel, up to 4 M pixels; was at most 2 M), pinholes filled, embedded in the PDF unresampled.
+  On the Samoa plot 3,324 x 1,202 px at 1.2 cm per pixel.
+- **`substrata multiview TARGET`** (new): one PDF page per location (`sam_sa3`) with the top-down orthoprojections
+  of all its depth plots at one shared scale. `TARGET` is a parent folder (searched for project folders) or a
+  project-id prefix (`cur`, `cur_sna`). `--points` per plot (default 5 M). The titles give each plot's
+  photos (enabled cameras) and points (full PLY). Every plot's numbers (also its length, width and area covered,
+  `measurements.footprint_dimensions`, and its centroid depth from the depth regression) are written to
+  `<output>.csv`. `--slope` adds each plot's slope
+  plane (the plane of `orient --slope` / `intercepts --slope`): a side view across its fall line at true
+  proportions (the level line through the centroid labelled with its depth, to check the depth registration), a
+  heatmap of the distance to the plane with arrows of the local downslope direction, and its slope, tilt P90,
+  aspect P90 and RMS, also in the CSV. Tilt P90, the angle within which 90 % of the plot's surface (smoothed over
+  2 m) lies from the plane, and aspect P90, how far the downslope direction (smoothed over 5 m) turns across the
+  plot (high for horseshoe or spur-shaped plots), are meant for cut-offs above which an along-slope frame does not
+  suit a plot (Samoa `sam_sa3`: tilt 19°, 28°, 30° and aspect 32°, 29°, 41° at 20, 40, 60 m; slopes 15°, 35°, 42°). `--auto-contrast [stretch|stretch-rgb|clahe]` adjusts each plot's
+  display contrast from its own pixels.
+- **API.** `ProjectInitializer.overview_pointcloud` (whole-plot subsample in the world frame, colour-corrected),
+  `StratifiedPly.sample_pointcloud` (a prefix as a `SimplePointCloud`, optionally transformed),
+  `initializer.find_projects` / `parse_project_id`, `visualizations.plot_multiview`,
+  `measurements.slope_plane_fit` (`SlopePlaneFit`: plane, slope, per-point deviation, RMS, tilt,
+  local downslope directions and their spread, aspect),
+  `measurements.footprint_dimensions` (`Footprint`: length and width along the principal axes, covered area, azimuth). `OrthoMap(values=)`
+  rasterises any per-point scalar with the colours (mean per pixel, or the shown point's with `color_mode="surface"`)
+  into `OrthoMap.values`, and `OrthoMap.apply_colormap` shows them as a heatmap. `OrthoMap(contrast=)` /
+  `OrthoMap.apply_contrast` (an `imageadjust` method, statistics from the pixels with points; `reference=` another
+  map's `filled_pixels()` for the same adjustment). `get_decimated_pcd` accepts a
+  `SimplePointCloud` without normals or colours.
+
 ### 14 December 2026: scale-bar figures from the full-resolution cloud
 
 - **Reading.** `substrata scalebars` reads its figures from the project's stratified full-resolution PLY, only

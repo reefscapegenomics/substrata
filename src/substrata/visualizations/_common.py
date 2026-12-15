@@ -2,7 +2,8 @@
 
 Plotly 3-D scene layout (axis ranges, aspect ratio, a compact colour bar with
 symmetric ticks, the right-hand padding that keeps scenes in the same place)
-used by the terrain figures, and the grey placeholder cell of the PDF reports.
+used by the terrain figures, the grey placeholder cell of the PDF reports, and
+the density-matched pixel size of top-down cloud images.
 No measurements are computed here.
 """
 
@@ -18,6 +19,28 @@ def _draw_placeholder(pdf, x, y, w, h, text=""):
     if text:
         pdf.set_xy(x, y + h / 2 - 2)
         pdf.cell(w, 4, text, align="C")
+
+
+def _density_pixel_width(points, points_per_pixel=3.0, max_pixels=4_000_000):
+    """Top-down image width (pixels) at which the points fill the image.
+
+    The pixel size follows the point density: about ``points_per_pixel`` points
+    per pixel over the part of the bounding box the points cover (estimated on a
+    coarse grid), so a full-resolution cloud gives a fine, gap-free image and a
+    decimated one a coarser image instead of scattered dots.
+    """
+    xy = np.asarray(points, dtype=float)[:, :2]
+    n = len(xy)
+    if n < 2:
+        return 64
+    ext = np.maximum(np.ptp(xy, axis=0), 1e-9)
+    g = int(np.clip(np.sqrt(n / 20.0), 8, 64))
+    sample = xy[::max(1, n // 1_000_000)]  # (coverage of <= 4096 cells: 1 M points do)
+    cells = np.minimum(((sample - xy.min(0)) / ext * g).astype(int), g - 1)
+    counts = np.bincount(cells[:, 0] * g + cells[:, 1], minlength=g * g)
+    covered = np.count_nonzero(counts) / (g * g)
+    pixels = np.clip(n / points_per_pixel / covered, 64 * 64, max_pixels)
+    return max(64, int(np.sqrt(pixels * ext[0] / ext[1])))
 
 
 # Right-hand padding (px) reserved in visualize_elevation_angle,

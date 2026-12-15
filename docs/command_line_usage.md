@@ -153,9 +153,11 @@ substrata scalebars --points 10000000
 
 ## Composite views
 
-Save composite views PDF for a point cloud showing multiple perspectives.
+Save a composite-views PDF of the whole plot: a top-down orthoprojection, a 3-D view and four side views, in the project's world frame (its `world_transform`; world x to the right) and with the YAML `color_correction` applied. Only the point cloud is read (no cameras or markers).
 
-Usage: `substrata views [--input PLY] [--output-pdf PDF]`
+When the project's full-resolution `<id>.ply` is stratified (`substrata stratify`), a uniform subsample is read from it as one prefix of at most `--points` points (default 20 M, `settings.OVERVIEW_POINTS`; the largest complete round that fits). Otherwise the project's point cloud is loaded, `<id>_dec50M.ply` when present, otherwise `<id>.ply` (or the `ply:` entry of the project YAML), stream-decimated to `--points` when given. `--input` takes either kind. The orthoprojection's pixel size follows the point density (about 3 points per pixel, at most 4 M pixels), pinholes of a few pixels are filled, and the image is embedded in the PDF unresampled. The 3-D and side views show 50,000 of the points. On a 580 M-point Samoa plot this took 5 s (18 M points, a 3,324 x 1,202 px orthoprojection at 1.2 cm per pixel) instead of 44 s from the `_dec50M.ply`.
+
+Usage: `substrata views [--input PLY] [--output-pdf PDF] [--points N]`
 
 ```bash
 # Using default behavior
@@ -163,6 +165,42 @@ substrata views
 
 # With explicit output path
 substrata views --input pointcloud.ply --output-pdf views.pdf
+```
+
+## Orthoprojections of all depth plots of a location (multiview)
+
+A PDF with one page per location (the first two parts of a project id: `sam_sa3` of `sam_sa3_20m_20250928`), each showing the top-down orthoprojections of all that location's plots, shallowest first. Give a parent folder, searched for project folders (folders named `site_location_depth_date` holding `<id>.yaml` or `<id>.ply`, at any level up to five folders down, so `survey/sam_sa3/sam_sa3_20m/sam_sa3_20m_20250928` is found; nothing inside a project is searched), or a project-id prefix such as `cur` or `cur_sna`, searched for below the current folder. A prefix matches whole parts of the id: `sam_sa1` matches `sam_sa1_20m_…` and not `sam_sa10_…`. Several dates of one depth are shown side by side, each labelled with its depth and date.
+
+Each plot is read as in `substrata views`, at most `--points` points per plot (default 5 M, `settings.MULTIVIEW_POINTS`): a prefix of its stratified PLY, else its PLY stream-decimated (slow for a plot with neither a stratified PLY nor a `_dec50M.ply`: the whole full-resolution PLY is read). The plots are drawn top-down in their own world frames, all at one scale (metres per inch on the page), each with a scale bar, in cells of one size that hold the largest plot; the grid and the page orientation (A4, `settings.MULTIVIEW_PAGE_SIZE`) are chosen to show the plots largest. Each title gives the plot's number of photos (the enabled cameras in `<id>.cams.xml`, else the image files in `<id>.photos/`) and of points (in the full-resolution `<id>.ply`). The images are rasterised at 300 dpi on the page (`settings.MULTIVIEW_DPI`), or coarser where the points are sparser. A plot without a `world_transform` is not known to be in metres: it is drawn at its own scale, marked "not scaled". A plot that cannot be read gets an empty panel with the error, and the rest of the PDF is still made.
+
+The numbers of every plot are also written to `<output>.csv` (`sam_sa3_multiview.csv` next to `sam_sa3_multiview.pdf`): id, location, nominal depth (from the id), date, photos, points (full PLY), points read, length and width (along the plot's principal axes) and area covered (0.25 m cells holding points, `measurements.footprint_dimensions`), the depth of the plot's centroid (from the project's depth regression, `depth_offset` + `up_vector` · position in the model frame; else the world z), with `--slope` the slope-plane numbers below, and the error of a plot that could not be read.
+
+`--slope` adds, to the right of every top-down view, the plot's slope plane: the plane `substrata orient --slope` and `substrata intercepts --slope` align the plot to (the total-least-squares plane of its points, `measurements.slope_plane_fit`), to judge whether an along-slope frame suits the plot. Above, a side view looking level across the plane's fall line, downslope to the right, at true proportions (no vertical exaggeration) and at one scale for all plots: the plot's surface facing the viewer, the plane's trace (dashed red) and a level line (dotted grey) through the plot's centroid, labelled with the centroid's depth (as in the CSV) to check the plot's depth registration against its nominal depth. Below, the top-down view again, smaller, coloured by each pixel's top point's distance to the plane (red above, blue below; one range for the page, in the colour bar at the top right), with arrows of the local downslope direction (about 12 across the plot) that show where its slope turns. Above the two, four numbers:
+
+- **slope**: the plane's inclination (degrees).
+- **tilt P90**: 90 % of the plot's area is within this angle of the plane. The plot's top surface is taken in the plane's frame (an elevation model of 0.25 m cells, `settings.SLOPE_FIT_CELL_M`), smoothed over 2 m (`settings.SLOPE_FIT_WINDOW_M`) so that corals and boulders do not count, and the angle between each cell's smoothed surface and the plane is measured. It is near 0 for a planar plot however rough, and large for a plot that bends or steps (a crest, a wall above a terrace): the parts an along-slope frame foreshortens, or hides from intercepts taken across it. The measure for a cut-off.
+- **RMS**: the root-mean-square distance of the points to the plane (m), relief included.
+- **aspect P90**: how far the downslope direction turns across the plot (degrees). The plot's top surface (an elevation model of 0.25 m cells, z up) is smoothed over 5 m (`settings.SLOPE_ASPECT_WINDOW_M`; wider than for the tilt, so that on gentle slopes the direction of metre-scale relief does not dominate), and each cell's downslope direction is compared with the plot's mean direction; aspect P90 is the angle within which 90 % of the plot's slope faces, each cell weighted by its steepness (flat cells, whose direction is noise, count little). It is low for a slope facing one way, however rough or steep, and high for one whose parts face different ways: a horseshoe or amphitheatre, a spur, a plot running around a corner. Tilt P90 also rises for these, but equally for a plot that steps down one face; aspect P90 tells the two apart.
+
+The numbers are also in the CSV (with the median tilt and aspect, and the mean downslope azimuth, degrees counter-clockwise from +x), to compare plots and choose cut-offs. A plot without a `world_transform` (z not known to be up) gets a side view along its y axis and no plane.
+
+`--auto-contrast [METHOD]` adjusts the display contrast of each plot's orthoprojection and side view (`OrthoMap.apply_contrast`, `substrata.imageadjust`), from that plot's own pixels (not the white background), so dark deep plots are brightened as much as shallow ones: `stretch` (the default without METHOD; one stretch for all channels, colours kept), `stretch-rgb` (per channel: also removes the blue-green cast, which can shift true colours) or `clahe` (local contrast). The heatmaps are not affected. Give `TARGET` before the flag, or a METHOD after it (`--auto-contrast cur` would read `cur` as the method).
+
+Usage: `substrata multiview [TARGET] [--output-pdf PDF] [--points N] [--slope] [--auto-contrast [METHOD]] [--local]`
+
+```bash
+# All plots below a parent folder (default: the current folder);
+# writes <folder>_multiview.pdf in the current folder
+substrata multiview /mnt/focal3/samoa_focal
+
+# All plots whose id starts with cur_sna, below the current folder
+substrata multiview cur_sna --output-pdf cur_sna.pdf
+
+# With every plot's slope plane (numbers in cur_sna_multiview.csv)
+substrata multiview cur_sna --slope
+
+# Brightened orthoprojections (stretch; or e.g. --auto-contrast stretch-rgb)
+substrata multiview cur_sna --auto-contrast
 ```
 
 ## Orientation and scaling

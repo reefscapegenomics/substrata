@@ -29,7 +29,7 @@ from substrata import settings
 from substrata.fileio import imread as _imread
 from substrata.imagecrops import encode_to_png_buffer, get_crop_img
 from substrata.logging import logger
-from substrata.visualizations._common import _draw_placeholder
+from substrata.visualizations._common import _density_pixel_width, _draw_placeholder
 from substrata.visualizations.photos import get_crop_img_from_masks
 
 
@@ -948,26 +948,6 @@ def _scalebar_summary(scalebars):
         f"Variance: {scalebars.var:.10f}\n"
         f"Std Error: {scalebars.sterr:.10f}"
     )
-
-
-def _density_pixel_width(points, points_per_pixel=3.0, max_pixels=4_000_000):
-    """Top-down image width (pixels) at which the points fill the image.
-
-    The pixel size follows the point density: about ``points_per_pixel`` points
-    per pixel over the part of the bounding box the points cover (estimated on a
-    coarse grid), so a full-resolution cloud gives a fine, gap-free image and a
-    decimated one a coarser image instead of scattered dots.
-    """
-    xy = np.asarray(points, dtype=float)[:, :2]
-    n = len(xy)
-    if n < 2:
-        return 64
-    ext = np.maximum(np.ptp(xy, axis=0), 1e-9)
-    g = int(np.clip(np.sqrt(n / 20.0), 8, 64))
-    cells = np.minimum(((xy - xy.min(0)) / ext * g).astype(int), g - 1)
-    covered = len(np.unique(cells[:, 0] * g + cells[:, 1])) / (g * g)
-    pixels = np.clip(n / points_per_pixel / covered, 64 * 64, max_pixels)
-    return max(64, int(np.sqrt(pixels * ext[0] / ext[1])))
 
 
 def _scalebar_target_figure(target, coords, title=None, width=4, height=4,

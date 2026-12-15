@@ -153,6 +153,8 @@ class OrthoMap:
         light: Optional[Union[List[float], np.ndarray]] = None,
         view_matrix: Optional[np.ndarray] = None,
         view_distance: Optional[float] = None,
+        values: Optional[np.ndarray] = None,
+        contrast: Optional[str] = None,
     ) -> None:
         """Initialize an OrthoMap from a point cloud.
 
@@ -206,6 +208,18 @@ class OrthoMap:
                 towards the viewer, and nearer things appear larger. The
                 resolution then holds at the depth of the centre; *mask_bbox*
                 is in the projected frame.
+            values: Optional per-point scalars (N,), e.g. the distance of each
+                point to a plane, its depth or a class confidence. They are
+                rasterised with the colours, by the same rule: the mean per
+                pixel (``"mean"``) or the value of the point shown
+                (``"surface"``; not with ``"brightest"``), into
+                :attr:`values` (H, W), NaN where empty. The image keeps the
+                points' colours; :meth:`apply_colormap` shows the values
+                instead (a heatmap).
+            contrast: Display contrast applied to the image once rasterised
+                (:meth:`apply_contrast`): a :mod:`substrata.imageadjust` method
+                (``"stretch"``, ``"stretch-rgb"``, ``"clahe"``); None or
+                ``"none"``: the points' colours as they are.
         """
         if color_mode not in ("mean", "brightest", "surface"):
             raise ValueError(
@@ -228,6 +242,13 @@ class OrthoMap:
         self.display_rotation = _display_rotation(display_rotation, rotation)
         self.rotation: np.ndarray = view_matrix if view_matrix is not None else self._rotation_to_z(up)
         points = np.asarray(pcd.points)
+        vals = None
+        if values is not None:
+            vals = np.asarray(values, dtype=np.float64).reshape(-1)
+            if len(vals) != len(points):
+                raise ValueError(f"values: {len(vals)} for {len(points)} points")
+            if color_mode == "brightest":
+                raise ValueError("values need color_mode 'mean' or 'surface'")
         rotated = (self.rotation @ points.T).T
         self._perspective = None
         if view_distance is not None:                            # camera on the view axis through the centre
@@ -237,6 +258,7 @@ class OrthoMap:
             front = np.isfinite(rotated[:, 0])
             if not front.all():
                 points, rotated, pcd = points[front], rotated[front], _subset_cloud(pcd, front)
+                vals = None if vals is None else vals[front]
         xs, ys, zs = rotated[:, 0], rotated[:, 1], rotated[:, 2]
         colors = self._get_colors(pcd, len(points))
         if shading:
@@ -251,6 +273,7 @@ class OrthoMap:
                 raise ValueError("OrthoMap: no points inside mask_bbox")
             xs, ys, zs, colors = xs[keep], ys[keep], zs[keep], colors[keep]
             points = points[keep]
+            vals = None if vals is None else vals[keep]
         else:
             min_x, max_x = float(xs.min()), float(xs.max())
             min_y, max_y = float(ys.min()), float(ys.max())
@@ -265,12 +288,20 @@ class OrthoMap:
         )
 
         self.surface_xyz: Optional[np.ndarray] = None
+        self.values: Optional[np.ndarray] = None
         if color_mode == "surface":
             self.image, top = self._rasterize_surface(
                 xs, ys, zs, colors, min_x, min_y, self.resolution, self.width, self.height)
             self.surface_xyz = np.full((self.height, self.width, 3), np.nan)
             self.surface_xyz[top >= 0] = np.asarray(points, dtype=np.float64)[top[top >= 0]]
+            if vals is not None:
+                self.values = np.full((self.height, self.width), np.nan)
+                self.values[top >= 0] = vals[top[top >= 0]]
         else:
+            if vals is not None:
+                self.values = self._rasterize_values(
+                    xs, ys, vals, min_x, min_y, self.resolution, self.width,
+                    self.height)
             self.image: np.ndarray = self._rasterize(
                 xs, ys, colors,
                 min_x, min_y,
@@ -279,6 +310,9 @@ class OrthoMap:
                 color_mode=color_mode,
             )
         self.z_profile = self._depth_profile(ys, zs, min_y, max_y)
+        self.contrast: Optional[str] = None
+        if contrast not in (None, "none"):
+            self.apply_contrast(contrast)
 
         logger.info(
             "OrthoMap created: %d x %d px  (%.6f %s/px, %d points)",
@@ -383,6 +417,115 @@ class OrthoMap:
         img[flat[first]] = np.asarray(colors, dtype=np.float64)[first]
         img = (np.clip(img, 0, 1) * 255).astype(np.uint8).reshape(height, width, 3)
         return img, top.reshape(height, width)
+
+    @staticmethod
+    def _rasterize_values(xs, ys, vals, min_x, min_y, resolution, width, height):
+        """Mean of *vals* per pixel (placed as by :meth:`_rasterize`); NaN: empty."""
+        ix = np.clip(((xs - min_x) / resolution).astype(int), 0, width - 1)
+        iy = np.clip(height - 1 - ((ys - min_y) / resolution).astype(int),
+                     0, height - 1)
+        flat = iy * width + ix
+        total = np.bincount(flat, weights=vals, minlength=height * width)
+        count = np.bincount(flat, minlength=height * width)
+        out = np.full(height * width, np.nan)
+        out[count > 0] = total[count > 0] / count[count > 0]
+        return out.reshape(height, width)
+
+    def filled_pixels(self) -> np.ndarray:
+        """The colours of the pixels that hold points, as an (N, 1, 3) uint8 image.
+
+        Empty pixels are pure white (the convention :meth:`fill_gaps` relies on).
+        Use as the ``reference`` of :meth:`apply_contrast` to give another map
+        (e.g. a side view of the same cloud) the same adjustment.
+        """
+        img = np.asarray(self.image)
+        return img[~np.all(img == 255, axis=-1)][:, None, :]
+
+    def apply_contrast(
+        self,
+        method: Optional[str] = "stretch",
+        reference: Optional[np.ndarray] = None,
+        **kw,
+    ) -> np.ndarray:
+        """Adjust the display contrast (:func:`substrata.imageadjust.auto_contrast`).
+
+        The statistics come from the pixels that hold points only, not from the
+        white background around the cloud; empty pixels stay white and points
+        are kept below pure white, so :meth:`fill_gaps` still tells them apart.
+
+        Args:
+            method: ``"stretch"`` (one stretch for all channels, colours kept),
+                ``"stretch-rgb"`` (per channel: also removes a colour cast),
+                ``"clahe"`` (local contrast) or another registered method; None
+                or ``"none"``: unchanged.
+            reference: Pixels the statistics come from (default
+                :meth:`filled_pixels`), e.g. another map's ``filled_pixels()``
+                taken before its own adjustment, so both get the same stretch.
+            **kw: Method options (``cutoff`` percent for the stretches, ...).
+
+        Returns:
+            The new image (H, W, 3) uint8 (also :attr:`image`).
+        """
+        if method in (None, "none"):
+            return self.image
+        from substrata.imageadjust import auto_contrast
+
+        img = np.asarray(self.image)
+        empty = np.all(img == 255, axis=-1)
+        ref = self.filled_pixels() if reference is None else reference
+        if empty.all() or len(ref) == 0:
+            return self.image
+        out = np.minimum(auto_contrast(img, method, reference=ref, **kw), 254)
+        out[empty] = 255
+        self.image = out.astype(np.uint8)
+        self.contrast = method
+        return self.image
+
+    def apply_colormap(
+        self,
+        cmap: str = "RdBu_r",
+        vmin: Optional[float] = None,
+        vmax: Optional[float] = None,
+    ) -> np.ndarray:
+        """Show :attr:`values` as a heatmap: replace :attr:`image` by their colours.
+
+        Empty pixels stay white. With neither limit given the range is symmetric
+        about 0 (the 98th percentile of ``|values|``), as suits signed values
+        such as distances to a plane. The range used is kept in
+        :attr:`value_range`. Overlays (:meth:`show`) and gap filling work on the
+        new image as on the colours.
+
+        Args:
+            cmap: Matplotlib colormap name.
+            vmin: Lower limit (default: from the values).
+            vmax: Upper limit (default: from the values).
+
+        Returns:
+            The new image (H, W, 3) uint8.
+
+        Raises:
+            ValueError: If the map was made without ``values``.
+        """
+        if self.values is None:
+            raise ValueError("apply_colormap: the OrthoMap was made without values")
+        filled = np.isfinite(self.values)
+        if vmin is None and vmax is None:
+            m = (float(np.percentile(np.abs(self.values[filled]), 98))
+                 if filled.any() else 1.0)
+            vmin, vmax = -(m or 1.0), (m or 1.0)
+        elif vmin is None or vmax is None:
+            lo, hi = ((np.nanmin(self.values), np.nanmax(self.values))
+                      if filled.any() else (0.0, 1.0))
+            vmin = lo if vmin is None else vmin
+            vmax = hi if vmax is None else vmax
+        span = max(float(vmax) - float(vmin), 1e-12)
+        t = np.clip((self.values - float(vmin)) / span, 0.0, 1.0)
+        rgba = _get_cmap(cmap)(np.where(filled, t, 0.0))
+        img = (rgba[..., :3] * 255).round().astype(np.uint8)
+        img[~filled] = 255
+        self.image = img
+        self.value_range = (float(vmin), float(vmax))
+        return img
 
     def __repr__(self) -> str:
         """Return a concise summary of the ortho map."""

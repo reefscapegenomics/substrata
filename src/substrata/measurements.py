@@ -43,6 +43,10 @@ __all__ = [
     "smoothed_surface_normals",
     "tpi_grid",
     "distances_to_plane",
+    "SlopePlaneFit",
+    "slope_plane_fit",
+    "Footprint",
+    "footprint_dimensions",
     "slope_normal_from_transform",
     "get_elevation_angle",
     # roughness, TPI/TRI, dispersion, colour
@@ -645,6 +649,234 @@ def smoothed_surface_normals(points, query_xy, window_m=8.0, cell_m=0.25):
     n = np.c_[-gx[qi[ok, 1], qi[ok, 0]], -gy[qi[ok, 1], qi[ok, 0]], np.ones(ok.sum())]
     out[ok] = n / np.linalg.norm(n, axis=1, keepdims=True)
     return out
+
+
+def _weighted_percentiles(values, weights, percents):
+    """Weighted percentiles (the smallest value whose cumulative weight reaches
+    each percent of the total)."""
+    order = np.argsort(values)
+    v, w = np.asarray(values, float)[order], np.asarray(weights, float)[order]
+    cum = np.cumsum(w)
+    if len(v) == 0 or cum[-1] <= 0:
+        return tuple(float("nan") for _ in percents)
+    return tuple(float(v[min(np.searchsorted(cum, p / 100.0 * cum[-1]), len(v) - 1)])
+                 for p in percents)
+
+
+@dataclass
+class Footprint:
+    """Top-down size of a plot (:func:`footprint_dimensions`)."""
+
+    #: Extent along the principal XY axis (metres).
+    length_m: float
+    #: Extent across it (metres).
+    width_m: float
+    #: Area of the occupied cells (square metres).
+    area_m2: float
+    #: Azimuth of the principal axis from +x, counter-clockwise (degrees, 0-180).
+    azimuth_deg: float
+    #: Cell used for the area (metres).
+    cell_m: float
+
+
+def footprint_dimensions(
+    points,
+    cell_m: float = settings.FOOTPRINT_CELL_M,
+) -> Footprint:
+    """Length, width and area of a plot seen from above.
+
+    * **length / width**: the extents along the principal axes of the points'
+      XY positions (PCA): a bounding box turned with the plot.
+    * **area**: the number of ``cell_m`` XY cells holding at least one point,
+      times the cell area: the ground the plot covers, holes and an irregular
+      outline included (smaller than length x width).
+
+    Args:
+        points: (N, 3) points (or an object with ``points``); z up, in metres.
+        cell_m: Cell size for the area (m).
+
+    Returns:
+        :class:`Footprint`.
+    """
+    pts = np.asarray(getattr(points, "points", points), dtype=float)
+    if len(pts) < 3:
+        raise ValueError("footprint_dimensions: fewer than 3 points")
+    xy = pts[:, :2]
+    centred = xy - xy.mean(axis=0)
+    _, vecs = np.linalg.eigh(np.cov(centred.T))
+    major = vecs[:, 1]  # (eigh: increasing eigenvalues)
+    along = centred @ np.c_[major, [-major[1], major[0]]]
+    lo, hi = along.min(axis=0), along.max(axis=0)
+    ij = np.floor((xy - xy.min(axis=0)) / cell_m).astype(np.int64)
+    cells = np.unique(ij[:, 0] * (int(ij[:, 1].max()) + 1) + ij[:, 1]).size
+    return Footprint(
+        length_m=float(hi[0] - lo[0]),
+        width_m=float(hi[1] - lo[1]),
+        area_m2=float(cells * cell_m ** 2),
+        azimuth_deg=float(np.degrees(np.arctan2(major[1], major[0])) % 180.0),
+        cell_m=float(cell_m),
+    )
+
+
+@dataclass
+class SlopePlaneFit:
+    """How well a plot is described by its slope plane (:func:`slope_plane_fit`)."""
+
+    #: The slope plane ``(a, b, c, d)``: ``a x + b y + c z + d = 0``, unit normal
+    #: facing up (``c >= 0``).
+    plane: Tuple[float, float, float, float]
+    #: Inclination of the plane: the angle between its normal and +z (degrees).
+    slope_deg: float
+    #: Signed distance of every point to the plane (positive above it).
+    deviation: np.ndarray
+    #: Root mean square of ``deviation``.
+    rms_m: float
+    #: Tilt of the smoothed top surface relative to the plane, per occupied
+    #: cell of the plane-frame elevation model (degrees).
+    tilt_deg: np.ndarray
+    #: Median of ``tilt_deg``.
+    tilt_median_deg: float
+    #: 90th percentile of ``tilt_deg``: 90 % of the plot's area is within this
+    #: angle of the plane.
+    tilt_p90_deg: float
+    #: Local downslope directions of the smoothed top surface (world frame, z
+    #: up), per occupied elevation-model cell: the cell centres (M, 2), unit
+    #: downslope vectors (M, 2) and steepness ``|gradient|`` (M,).
+    downslope_xy: np.ndarray
+    downslope_dir: np.ndarray
+    steepness: np.ndarray
+    #: Steepness-weighted circular mean of the downslope directions: azimuth
+    #: from +x, counter-clockwise (degrees).
+    aspect_mean_deg: float
+    #: Angle of each cell's downslope direction from ``aspect_mean_deg``
+    #: (degrees, 0-180).
+    aspect_dev_deg: np.ndarray
+    #: Steepness-weighted median and 90th percentile of ``aspect_dev_deg``: 90 %
+    #: of the plot's slope faces within this angle of its mean downslope
+    #: direction.
+    aspect_median_deg: float
+    aspect_p90_deg: float
+    #: Smoothing windows (tilt, aspect) and elevation-model cell used (metres).
+    window_m: float
+    cell_m: float
+    aspect_window_m: float
+
+
+def slope_plane_fit(
+    pcd,
+    window_m: float = settings.SLOPE_FIT_WINDOW_M,
+    cell_m: float = settings.SLOPE_FIT_CELL_M,
+    aspect_window_m: float = settings.SLOPE_ASPECT_WINDOW_M,
+) -> SlopePlaneFit:
+    """The slope plane of a plot and how far the plot departs from it.
+
+    The plane is the one ``substrata orient --slope`` and ``substrata intercepts
+    --slope`` align the plot to (``PointCloud.apply_along_slope_transform``):
+    the total-least-squares plane of all the points
+    (:func:`get_best_fit_plane_pca`), its normal turned up. Two departures from
+    it are measured:
+
+    * **deviation**: each point's signed distance to the plane
+      (:func:`distances_to_plane`), and its root mean square (``rms_m``; for this
+      plane the square root of the smallest principal variance). It includes
+      the small-scale relief (corals, boulders).
+    * **tilt**: in the plane's frame (the plane at height 0), the elevation
+      model of the top surface (:func:`dem`: the highest point per ``cell_m``
+      cell; empty cells filled from the nearest) is smoothed with a
+      ``window_m`` moving average, removing relief smaller than the window, and
+      the tilt of each occupied cell is ``atan(|gradient|)``: the angle between
+      the smoothed surface and the plane. ``tilt_p90_deg`` (90 % of the plot's
+      area is within that angle of the plane) summarises how far the plot's
+      shape departs from a plane: 0 for a planar plot however rough, large for
+      a plot that bends or steps (a crest, a wall over a terrace), where an
+      along-slope frame foreshortens or hides the parts tilted away from it.
+    * **aspect**: the world-frame elevation model (z up), smoothed over
+      ``aspect_window_m`` (wider than for the tilt: on a gentle slope the
+      direction of metre-scale relief would dominate), gives each occupied
+      cell's downslope direction (``-gradient``) and
+      steepness (``|gradient|``). ``aspect_p90_deg`` is the steepness-weighted
+      90th percentile of the angle between each cell's direction and their
+      steepness-weighted circular mean (flat cells, whose direction is noise,
+      count little): low for a slope facing one way, however rough, high for
+      one whose direction turns across the plot (a horseshoe or a spur, whose
+      parts face different ways).
+
+    The cloud must be in metres with z up (the world frame), and should be a
+    roughly uniform sample of the plot (e.g.
+    ``ProjectInitializer.overview_pointcloud``).
+
+    Args:
+        pcd: Object with ``points`` (N, 3), or an (N, 3) array.
+        window_m: Smoothing window for the tilt (m).
+        cell_m: Elevation-model cell (m).
+        aspect_window_m: Smoothing window for the downslope directions (m).
+
+    Returns:
+        :class:`SlopePlaneFit`.
+    """
+    from scipy import ndimage
+
+    pts = np.asarray(getattr(pcd, "points", pcd), dtype=float)
+    if len(pts) < 3:
+        raise ValueError("slope_plane_fit: fewer than 3 points")
+    from types import SimpleNamespace
+
+    a, b, c, d, _ = get_best_fit_plane_pca(SimpleNamespace(points=pts),
+                                           align_normals=False)
+    n = np.array([a, b, c], dtype=float)
+    n /= np.linalg.norm(n)
+    if n[2] < 0:
+        n, d = -n, -d
+    plane = (float(n[0]), float(n[1]), float(n[2]), float(d))
+    deviation = distances_to_plane(pts, plane)
+
+    # the plane's frame: e1, e2 in the plane, height along the normal
+    e1 = np.cross(n, [1.0, 0.0, 0.0] if abs(n[0]) < 0.9 else [0.0, 1.0, 0.0])
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(n, e1)
+    local = np.c_[pts @ e1, pts @ e2, deviation]
+    z, _ = dem(local, cell_m)
+    occupied = np.isfinite(z)
+    size = max(int(round(window_m / cell_m)), 1)
+    trend = ndimage.uniform_filter(_fill_nearest(z), size=size, mode="nearest")
+    gy, gx = np.gradient(trend, cell_m)
+    tilt = np.degrees(np.arctan(np.hypot(gx, gy)))[occupied]
+
+    # downslope directions of the smoothed top surface in the world frame
+    zw, (x0, y0) = dem(pts, cell_m)
+    occ_w = np.isfinite(zw)
+    size_w = max(int(round(aspect_window_m / cell_m)), 1)
+    gyw, gxw = np.gradient(
+        ndimage.uniform_filter(_fill_nearest(zw), size=size_w, mode="nearest"), cell_m)
+    jj, ii = np.nonzero(occ_w)
+    centres = np.c_[x0 + (ii + 0.5) * cell_m, y0 + (jj + 0.5) * cell_m]
+    down = -np.c_[gxw[occ_w], gyw[occ_w]]
+    steep = np.hypot(down[:, 0], down[:, 1])
+    unit = down / np.maximum(steep, 1e-12)[:, None]
+    weight = steep if steep.sum() > 0 else np.ones_like(steep)
+    mean_dir = np.arctan2((weight * unit[:, 1]).sum(), (weight * unit[:, 0]).sum())
+    theta = np.arctan2(unit[:, 1], unit[:, 0])
+    aspect_dev = np.degrees(np.abs((theta - mean_dir + np.pi) % (2 * np.pi) - np.pi))
+    aspect_median, aspect_p90 = _weighted_percentiles(aspect_dev, weight, (50, 90))
+    return SlopePlaneFit(
+        plane=plane,
+        slope_deg=float(np.degrees(np.arccos(np.clip(n[2], -1.0, 1.0)))),
+        deviation=deviation,
+        rms_m=float(np.sqrt(np.mean(deviation ** 2))),
+        tilt_deg=tilt,
+        tilt_median_deg=float(np.median(tilt)),
+        tilt_p90_deg=float(np.percentile(tilt, 90)),
+        downslope_xy=centres,
+        downslope_dir=unit,
+        steepness=steep,
+        aspect_mean_deg=float(np.degrees(mean_dir) % 360.0),
+        aspect_dev_deg=aspect_dev,
+        aspect_median_deg=aspect_median,
+        aspect_p90_deg=aspect_p90,
+        window_m=float(window_m),
+        cell_m=float(cell_m),
+        aspect_window_m=float(aspect_window_m),
+    )
 
 
 def get_plane_angles(pcd, vis=False, generate_image=True, reference_normal=None):

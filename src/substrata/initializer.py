@@ -1,5 +1,6 @@
 # Standard Library
 import os
+import re as _re
 
 # Third-Party Libraries
 import yaml
@@ -294,6 +295,63 @@ class ProjectInitializer:
         from substrata.stratified import is_stratified
 
         return is_stratified(self.ply_full_path)
+
+    def overview_pointcloud(
+        self,
+        max_points: int | None = None,
+        ply_path: str | None = None,
+        world: bool = True,
+        color_correction: bool = True,
+    ):
+        """A uniform subsample of the whole plot, e.g. for its orthoprojection.
+
+        Read from the stratified full-resolution PLY when there is one: a prefix
+        of at most ``max_points`` (default ``settings.OVERVIEW_POINTS``), which is
+        one contiguous read. Otherwise the project's PLY (``ply_filepath``) is
+        loaded, stream-decimated to ``max_points`` when given. Cameras, markers
+        and annotations are not loaded.
+
+        Args:
+            max_points: Point budget.
+            ply_path: A PLY in place of the project's (stratified or not).
+            world: Move the cloud into the world frame (``world_transform``).
+            color_correction: Apply the YAML ``color_correction`` (unless the
+                PLY's colours already carry it).
+
+        Returns:
+            A ``SimplePointCloud`` (stratified PLY) or ``PointCloud``, with
+            ``filepath`` set to the PLY read.
+
+        Raises:
+            ValueError: If there is no PLY.
+        """
+        from substrata import pointclouds
+        from substrata.stratified import StratifiedPly, is_stratified
+
+        if ply_path is None:
+            ply_path = self.ply_full_path if self.ply_stratified else self.ply_filepath
+        if not ply_path:
+            raise ValueError(f"{self.id}: no point cloud (PLY) found")
+        transform = np.asarray(self.world_transform, dtype=float) if world else None
+        if is_stratified(ply_path):
+            budget = settings.OVERVIEW_POINTS if max_points is None else max_points
+            pcd = StratifiedPly(ply_path).sample_pointcloud(budget, transform=transform)
+        else:
+            pcd = pointclouds.PointCloud(ply_path, max_points=max_points)
+            if transform is not None:
+                pcd.apply_transform(transform)
+        if (color_correction and self.color_correction is not None
+                and not pointclouds.ply_is_color_corrected(ply_path)):
+            if isinstance(pcd, pointclouds.PointCloud):
+                pcd.apply_color_correction(self.color_correction)
+            else:
+                from substrata.color_calibration import apply_correction
+
+                c = pcd.colors
+                for s in range(0, len(c), 5_000_000):  # (no full-size temporaries)
+                    c[s:s + 5_000_000] = apply_correction(
+                        c[s:s + 5_000_000] * 255.0, self.color_correction) / 255.0
+        return pcd
 
     @property
     def thumbnails_root(self) -> str | None:
@@ -1241,6 +1299,95 @@ class ProjectInitializer:
         if self.yaml_path is not None:
             yaml_filename = os.path.basename(self.yaml_path)
             self.yaml_path = os.path.join(new_base_path, yaml_filename)
+
+
+_PROJECT_ID = _re.compile(
+    r"(?P<site>[A-Za-z0-9]+)_(?P<loc>[A-Za-z0-9]+)_(?P<depth>\d+(?:\.\d+)?)m"
+    r"(?:_(?P<date>\w+))?"
+)
+
+
+def parse_project_id(name: str) -> dict | None:
+    """The parts of a project id named ``site_location_depth[_date]``.
+
+    E.g. ``cur_sna_20m_20200303`` gives ``location`` ``"cur_sna"``,
+    ``depth_m`` 20.0 and ``date`` ``"20200303"`` (None when the name has no
+    date part).
+
+    Args:
+        name: A project id or folder name.
+
+    Returns:
+        dict with ``location``, ``depth_m`` and ``date``, or None when the name
+        does not follow the convention.
+    """
+    m = _PROJECT_ID.fullmatch(os.path.basename(os.path.normpath(str(name))))
+    if m is None:
+        return None
+    return {
+        "location": f"{m['site']}_{m['loc']}",
+        "depth_m": float(m["depth"]),
+        "date": m["date"],
+    }
+
+
+def _is_project_dir(path: str) -> bool:
+    """A folder named as a project id that holds ``<id>.yaml`` or ``<id>.ply``."""
+    name = os.path.basename(os.path.normpath(path))
+    return parse_project_id(name) is not None and any(
+        os.path.isfile(os.path.join(path, name + ext)) for ext in (".yaml", ".ply"))
+
+
+def find_projects(target: str = ".", max_depth: int = 5) -> list:
+    """Project folders below a parent folder, or with an id prefix.
+
+    ``target`` is either a folder, searched for project folders (named
+    ``site_location_depth_date`` and holding ``<id>.yaml`` or ``<id>.ply``;
+    nothing inside a project is searched), or a prefix of project ids
+    (``cur``, ``cur_sna``, also with a folder: ``data/cur``), matched whole
+    underscore-separated parts at a time (``sam_sa1`` matches ``sam_sa1_20m_…``
+    and not ``sam_sa10_…``) and searched for below the current folder (or the
+    prefix's folder).
+
+    Args:
+        target: Parent folder or project-id prefix.
+        max_depth: Folder levels searched below the parent folder.
+
+    Returns:
+        list of project folder paths, sorted by location, depth and date.
+    """
+    if os.path.isdir(target):
+        root, prefix = target, None
+    else:
+        root = os.path.dirname(target) or "."
+        prefix = os.path.basename(target).rstrip("_")
+    found = []
+    if _is_project_dir(root):
+        found.append(os.path.normpath(root))
+    else:
+        root = os.path.normpath(root)
+        base_depth = root.rstrip(os.sep).count(os.sep)
+        for dirpath, dirnames, _ in os.walk(root, followlinks=True):
+            keep = []
+            for d in sorted(dirnames):
+                if d.startswith(".") or "." in d:  # (hidden, <id>.photos, …)
+                    continue
+                p = os.path.join(dirpath, d)
+                if _is_project_dir(p):
+                    found.append(p)  # (not searched inside)
+                elif p.count(os.sep) - base_depth < max_depth:
+                    keep.append(d)
+            dirnames[:] = keep
+    if prefix:
+        found = [p for p in found
+                 if os.path.basename(p) == prefix
+                 or os.path.basename(p).startswith(prefix + "_")]
+
+    def order(p):
+        info = parse_project_id(p)
+        return (info["location"], info["depth_m"], info["date"] or "", p)
+
+    return sorted(found, key=order)
 
 
 def _relative_to(path: str, base: str | None) -> str:

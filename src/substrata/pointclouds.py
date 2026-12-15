@@ -2588,8 +2588,11 @@ def get_decimated_pcd(
     rng = np.random.default_rng(0) if rng is None else rng  # deterministic by default
 
     points = np.asarray(pcd.points)
-    colors = np.asarray(pcd.colors)
-    normals = np.asarray(pcd.normals)
+    # (a SimplePointCloud has no attribute for what it was made without)
+    colors = np.asarray(getattr(pcd, "colors", None) if getattr(pcd, "colors", None)
+                        is not None else np.empty((0, 3)))
+    normals = np.asarray(getattr(pcd, "normals", None) if getattr(pcd, "normals", None)
+                         is not None else np.empty((0, 3)))
 
     if len(points) <= target_points and isinstance(pcd, PointCloud):
         return pcd

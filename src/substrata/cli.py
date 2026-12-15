@@ -743,28 +743,254 @@ def handle_colors(args):
 def handle_views(args):
     """Save a composite-views PDF for a point cloud.
 
-    Initializes the project (loading the point cloud, and cameras/markers
-    when available) and renders multiple perspectives to a PDF.
+    The views are of the whole plot in the world frame (``world_transform``),
+    colour-corrected when the YAML has a ``color_correction``. A stratified
+    full-resolution PLY (the project's, or --input) is read as a uniform prefix
+    of at most --points (default ``settings.OVERVIEW_POINTS``); any other PLY is
+    loaded (stream-decimated to --points when given). Cameras, markers and
+    annotations are not loaded.
 
     Args:
         args: Parsed CLI arguments.
     """
-    # Use initializer to infer defaults from CWD when not provided
+    from substrata import visualizations
     from substrata.initializer import ProjectInitializer
+    from substrata.stratified import is_stratified
 
     base, cwd = _cwd_base()
     init = ProjectInitializer(path=cwd, local=getattr(args, "local", False))
+    ply_path = args.input or (
+        init.ply_full_path if init.ply_stratified else init.ply_filepath)
+    if not ply_path:
+        raise SystemExit("No input PLY found. Provide --input/--ply or ensure "
+                         "initializer finds a PLY in CWD.")
+    if is_stratified(ply_path):
+        print("Reading a uniform subsample of "
+              f"{os.path.basename(ply_path)} (stratified)")
+    else:
+        print(f"Loading {os.path.basename(ply_path)} (not stratified; `substrata "
+              "stratify` for a faster, finer orthoprojection)")
+    try:
+        pcd = init.overview_pointcloud(max_points=args.points, ply_path=ply_path)
+    except ValueError as e:
+        raise SystemExit(f"views: {e}")
+    print(f"  {len(pcd.points):,} points")
 
-    # Allow explicit override of PLY path
-    if args.input:
-        init.pcd_filepath = args.input
-
-    # Initialize project (loads PCD, cameras/markers if available)
-    init.initialize()
-
-    # Save composite views PDF from initialized point cloud
     output_pdf = args.output_pdf or _get_output_filepath(init, "views.pdf")
-    init.pcd.save_pdf(filepath=output_pdf)
+    visualizations.save_views_pdf(pcd, output_pdf)
+    print(f"Saved views to {output_pdf}")
+
+
+def _multiview_counts(init):
+    """A project's photos and points, for ``substrata multiview``.
+
+    Photos: the enabled cameras in ``<id>.cams.xml`` (Metashape: a camera
+    without an ``enabled`` attribute is enabled), else the image files in
+    ``<id>.photos/`` (two levels deep). Points: the vertex count in the header
+    of the full-resolution PLY (``<id>.ply``), else of the project's PLY.
+    None for what cannot be found.
+    """
+    import xml.etree.ElementTree as ET
+
+    from substrata.stratified import read_ply_header
+
+    photos = None
+    xml = getattr(init, "cams_xml_filepath", None)
+    if xml and os.path.isfile(xml):
+        try:
+            cams = [c for c in ET.parse(xml).getroot().iter("camera")
+                    if c.get("label") is not None]
+            photos = sum(c.get("enabled", "true").lower() != "false" for c in cams)
+        except ET.ParseError:
+            photos = None
+    folder = getattr(init, "photos_path", None)
+    if photos is None and folder and os.path.isdir(folder):
+        exts = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".dng")
+        photos = 0
+        for root, dirs, files in os.walk(folder):
+            if root[len(folder):].count(os.sep) >= 1:
+                dirs[:] = []
+            photos += sum(f.lower().endswith(exts) for f in files)
+    points = None
+    for ply in (getattr(init, "ply_full_path", None), init.ply_filepath):
+        if ply and os.path.isfile(ply):
+            try:
+                points = read_ply_header(ply).n_vertices
+                break
+            except ValueError:
+                continue
+    return photos, points
+
+
+def handle_multiview(args):
+    """One PDF page per location with the orthoprojections of all its depth plots.
+
+    Projects are found below a parent folder, or by id prefix
+    (:func:`substrata.initializer.find_projects`) and grouped by location (the
+    first two parts of the id, e.g. ``sam_sa3``); each page shows that
+    location's plots, shallowest first, top-down in their world frames at one
+    shared scale (:func:`substrata.visualizations.plot_multiview`); with
+    --slope each also gets its slope plane (the plane orient/intercepts --slope
+    align to, :func:`substrata.measurements.slope_plane_fit`): a side view across
+    its fall line, a heatmap of the distance to the plane and the fit's slope,
+    tilt P90 and RMS, to judge whether an along-slope frame suits it. Each plot is
+    read with ``ProjectInitializer.overview_pointcloud`` (a prefix of a
+    stratified PLY, else the PLY stream-decimated), at most --points points.
+
+    Args:
+        args: Parsed CLI arguments.
+    """
+    import itertools
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.backends.backend_pdf import PdfPages
+
+    from substrata import visualizations
+    from substrata.frames import metres_per_unit
+    from substrata.initializer import (
+        ProjectInitializer, find_projects, parse_project_id,
+    )
+    from substrata.annotations import depth_in_m
+    from substrata.measurements import footprint_dimensions, slope_plane_fit
+
+    target = args.target
+    projects = find_projects(target)
+    if not projects:
+        where = (f"below {target}" if os.path.isdir(target)
+                 else f"with id prefix {os.path.basename(target)!r} below "
+                      f"{os.path.dirname(target) or '.'}")
+        raise SystemExit(f"multiview: no projects found {where}.")
+    if args.output_pdf:
+        output_pdf = args.output_pdf
+    else:
+        name = os.path.basename(os.path.abspath(target).rstrip(os.sep)).rstrip("_")
+        output_pdf = os.path.join(os.getcwd(), f"{name}_multiview.pdf")
+    points = args.points or settings.MULTIVIEW_POINTS
+    groups = [(loc, list(dirs)) for loc, dirs in itertools.groupby(
+        projects, key=lambda d: parse_project_id(d)["location"])]
+    print(f"{len(projects)} plots at {len(groups)} locations")
+    table = []
+
+    with PdfPages(output_pdf) as pdf:
+        for loc, dirs in groups:
+            panels = []
+            for d in dirs:
+                info = parse_project_id(d)
+                date = info["date"] or ""
+                if len(date) == 8 and date.isdigit():
+                    date = f"{date[:4]}-{date[4:6]}-{date[6:]}"
+                label = f"{info['depth_m']:g} m" + (f"  {date}" if date else "")
+                panel = {"label": label, "pcd": None, "metres_per_unit": None}
+                row = {"id": os.path.basename(d), "location": loc,
+                       "nominal_depth_m": f"{info['depth_m']:g}",
+                       "date": info["date"] or ""}
+                notes = []
+                try:
+                    init = ProjectInitializer(
+                        path=d, local=getattr(args, "local", False))
+                    if not init.ply_stratified and init.ply_filepath:
+                        print(f"  {os.path.basename(d)}: reading "
+                              f"{os.path.basename(init.ply_filepath)} (not stratified: "
+                              "the whole file is streamed)", flush=True)
+                    pcd = init.overview_pointcloud(max_points=points)
+                    # the world frame is in metres once oriented; else the model's
+                    # units, in metres only with a scale_factor
+                    world = np.asarray(init.world_transform, dtype=float)
+                    oriented = not np.allclose(world, np.eye(4))
+                    mpu = (1.0 if oriented
+                           else metres_per_unit(None, init.scale_factor)
+                           if init.scale_factor else None)
+                    panel["pcd"], panel["metres_per_unit"] = pcd, mpu
+                    pts = np.asarray(pcd.points)
+                    row["points_read"] = len(pts)
+                    photos, full_points = _multiview_counts(init)
+                    panel["photos"], panel["points"] = photos, full_points
+                    row["photos"] = "" if photos is None else photos
+                    row["points"] = "" if full_points is None else full_points
+                    if mpu:
+                        fp = footprint_dimensions(pts if mpu == 1.0 else pts * mpu)
+                        row.update(length_m=f"{fp.length_m:.2f}",
+                                   width_m=f"{fp.width_m:.2f}",
+                                   area_m2=f"{fp.area_m2:.1f}")
+                        notes.append(f"{fp.area_m2:,.0f} m²")
+                    # the depth of the centroid: the project's depth regression
+                    # (orig frame), else the world z once oriented
+                    centroid = pts.mean(axis=0)
+                    depth = None
+                    if init.up_vector is not None and init.depth_offset is not None:
+                        orig = np.linalg.solve(world[:3, :3], centroid - world[:3, 3])
+                        depth = depth_in_m(orig, init.up_vector, init.depth_offset)
+                    elif oriented:
+                        depth = float(centroid[2])
+                    if depth is not None:
+                        panel["centroid_depth_m"] = depth
+                        row["centroid_depth_m"] = f"{depth:.2f}"
+                        notes.append(f"centroid at {depth:.1f} m")
+                    if args.slope and oriented:
+                        # the plane orient/intercepts --slope align to (z is up
+                        # only in the world frame)
+                        fit = slope_plane_fit(pcd)
+                        panel["slope_fit"] = fit
+                        notes.append(
+                            f"slope {fit.slope_deg:.1f}°, tilt P90 "
+                            f"{fit.tilt_p90_deg:.1f}°, aspect P90 "
+                            f"{fit.aspect_p90_deg:.1f}°, RMS {fit.rms_m:.2f} m")
+                        row.update(slope_deg=f"{fit.slope_deg:.2f}",
+                                   tilt_median_deg=f"{fit.tilt_median_deg:.2f}",
+                                   tilt_p90_deg=f"{fit.tilt_p90_deg:.2f}",
+                                   rms_m=f"{fit.rms_m:.4f}",
+                                   aspect_mean_deg=f"{fit.aspect_mean_deg:.1f}",
+                                   aspect_median_deg=f"{fit.aspect_median_deg:.2f}",
+                                   aspect_p90_deg=f"{fit.aspect_p90_deg:.2f}",
+                                   tilt_window_m=f"{fit.window_m:g}",
+                                   aspect_window_m=f"{fit.aspect_window_m:g}")
+                    if not oriented:
+                        notes.append("no world_transform")
+                    counts = ", ".join(
+                        f"{v:,} {k}" for k, v in (("photos", photos),
+                                                  ("points", full_points))
+                        if v is not None)
+                    print(f"  {os.path.basename(d)}: {len(pts):,} points read from "
+                          f"{os.path.basename(pcd.filepath)}"
+                          + (f" ({counts})" if counts else "")
+                          + "".join(f"; {n}" for n in notes))
+                except Exception as e:  # (one unreadable plot does not stop the PDF)
+                    panel["error"] = str(e)
+                    row["error"] = str(e)
+                    print(f"  {os.path.basename(d)}: skipped ({e})", file=sys.stderr)
+                table.append(row)
+                panels.append(panel)
+            fig = visualizations.plot_multiview(
+                panels, slope=args.slope, contrast=args.auto_contrast,
+                title=f"{loc}  ({len(dirs)} plot{'s' if len(dirs) != 1 else ''})")
+            try:
+                pdf.savefig(fig)
+            finally:
+                plt.close(fig)
+            del panels
+    print(f"Saved {len(groups)} page{'s' if len(groups) != 1 else ''} to {output_pdf}")
+    # one row per plot: its size, centroid depth and (--slope) slope-plane fit
+    import csv
+    import io
+
+    from substrata.fileio import atomic_write_text
+
+    columns = ["id", "location", "nominal_depth_m", "date", "photos", "points",
+               "points_read", "length_m", "width_m", "area_m2", "centroid_depth_m"]
+    if args.slope:
+        columns += ["slope_deg", "tilt_median_deg", "tilt_p90_deg", "rms_m",
+                    "aspect_mean_deg", "aspect_median_deg", "aspect_p90_deg",
+                    "tilt_window_m", "aspect_window_m"]
+    columns.append("error")
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=columns, restval="")
+    w.writeheader()
+    w.writerows(table)
+    table_csv = os.path.splitext(output_pdf)[0] + ".csv"
+    atomic_write_text(table_csv, buf.getvalue())
+    print(f"Saved the numbers of {len(table)} plots to {table_csv}")
 
 
 def handle_segment(args):
@@ -6586,10 +6812,86 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output PDF filepath.",
     )
     p_views.add_argument(
+        "-n",
+        "--points",
+        dest="points",
+        type=int,
+        default=None,
+        help="Max points read. A stratified PLY is read as a uniform prefix of at "
+             f"most this many (default {settings.OVERVIEW_POINTS:,}); another PLY is "
+             "stream-decimated to it (default: all).",
+    )
+    p_views.add_argument(
         "--local",
         dest="local",
         action="store_true",
         help="Reset all paths to local (relative to project path).",
+    )
+
+    # multiview
+    p_mv = subparsers.add_parser(
+        "multiview",
+        help="PDF with one page per location: the orthoprojections of all its "
+             "depth plots.",
+    )
+    p_mv.add_argument(
+        "target",
+        nargs="?",
+        default=".",
+        help="Parent folder searched for project folders, or a project-id prefix "
+             "(e.g. cur or cur_sna, searched for below the current folder). Default: "
+             "the current folder.",
+    )
+    p_mv.add_argument(
+        "--output-pdf",
+        "--output_pdf",
+        dest="output_pdf",
+        type=str,
+        default=None,
+        help="Output PDF (default: <folder or prefix>_multiview.pdf in the current "
+             "folder).",
+    )
+    p_mv.add_argument(
+        "-n",
+        "--points",
+        dest="points",
+        type=int,
+        default=None,
+        help=f"Max points read per plot (default {settings.MULTIVIEW_POINTS:,}): a "
+             "prefix of a stratified PLY, else the PLY stream-decimated.",
+    )
+    p_mv.add_argument(
+        "--slope",
+        dest="slope",
+        action="store_true",
+        help="Also show each plot's slope plane (the plane `orient --slope` and "
+             "`intercepts --slope` align to) to the right of its top-down view: a "
+             "side view across the fall line (true proportions), a heatmap of the "
+             "distance to the plane, and the plane's slope, tilt P90 (90%% of the "
+             "plot's area, smoothed over settings.SLOPE_FIT_WINDOW_M, is within this "
+             "angle of the plane) and RMS distance.",
+    )
+    p_mv.add_argument(
+        "--auto-contrast",
+        "--auto_contrast",
+        dest="auto_contrast",
+        nargs="?",
+        const=settings.CONTRAST_METHOD_DEFAULT,
+        default=None,
+        choices=["none", "stretch", "stretch-rgb", "clahe"],
+        metavar="METHOD",
+        help="Adjust the display contrast of each plot's orthoprojection (and side "
+             "view), from that plot's own pixels (substrata.imageadjust): 'stretch' "
+             "brightens with one stretch for all channels (colours kept; the "
+             f"default without METHOD: {settings.CONTRAST_METHOD_DEFAULT}), "
+             "'stretch-rgb' per channel (also removes a colour cast), 'clahe' local "
+             "contrast. Default: the points' colours as they are.",
+    )
+    p_mv.add_argument(
+        "--local",
+        dest="local",
+        action="store_true",
+        help="Reset each project's paths to its folder.",
     )
 
     # orient
@@ -9252,6 +9554,7 @@ def main():
         "head": handle_head,
         "scalebars": handle_scalebars,
         "views": handle_views,
+        "multiview": handle_multiview,
         "orient": handle_orient,
         "segment": handle_segment,
         "colonies": handle_colonies,
