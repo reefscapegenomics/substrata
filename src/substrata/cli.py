@@ -2299,7 +2299,7 @@ def _load_align_input(path: str, label: str) -> dict:
             ProjectInitializer(path=path) if is_dir else ProjectInitializer(yaml=path)
         )
         return {
-            "ply": init.ply_filepath,
+            "ply": init.ply_filepath or init.ply_full_path,  # (no `ply:` key)
             "cams_meta_json": init.cams_meta_json_filepath,
             "world_transform": np.asarray(init.world_transform, dtype=float),
             "scale_factor": init.scale_factor,
@@ -2420,6 +2420,12 @@ def handle_align(args):
         raise SystemExit("align --refine is only valid together with --cameras")
     if args.max_residual is not None and not args.cameras:
         raise SystemExit("align --max-residual is only valid together with --cameras")
+    saved_path = getattr(args, "fit", None)
+    save_path = getattr(args, "save_fit", None)
+    if saved_path and (args.cameras or save_path):
+        raise SystemExit(
+            "align --fit uses a saved fit: leave out --cameras, --refine and --save-fit"
+        )
 
     src = _load_align_input(args.source, "source")
     tgt = _load_align_input(args.target, "target")
@@ -2455,7 +2461,13 @@ def handle_align(args):
     cam_fit = None
     metrics = fit = None
     src_pcd = tgt_pcd = None
-    if args.cameras:
+    if saved_path:
+        saved = _read_align_fit(saved_path, src, tgt, args)
+        T_raw, cam_fit, fit = saved["T"], saved["cam_fit"], saved["fit"]
+        metrics = saved["metrics"]
+        args.method_text = saved["method"]
+        print(f"Using the fit saved in {saved_path} ({saved['method']})")
+    elif args.cameras:
         cam_fit = _align_on_cameras(
             src, tgt, with_scaling=allow_scaling, max_residual=args.max_residual
         )
@@ -2505,6 +2517,9 @@ def handle_align(args):
                 T_final,
             )
 
+    if save_path:
+        _save_align_fit(args, src, tgt, T_raw, cam_fit, metrics, fit)
+
     # the report is written for a rejected fit too: it shows what went wrong
     if args.pdf:
         _save_align_qc_pdf(args, src, tgt, T_raw, T_final, cam_fit, metrics, fit)
@@ -2527,6 +2542,106 @@ def handle_align(args):
         init.world_transform = T_final
         init.save_config_to_yaml(args.output_yaml)
         print(f"Wrote aligned source project YAML: {args.output_yaml}")
+
+
+def _align_notes(fit) -> list[str]:
+    """What to be wary of in a surface fit, as one-line notes."""
+    if not fit.is_reliable:
+        return ["this fit is probably WRONG (little of the surface matches)"]
+    notes = []
+    if fit.distinctness is not None and fit.distinctness < settings.ALIGN_DISTINCT:
+        notes.append("another placement correlated nearly as well: check it")
+    # (after a refinement there is no score, and the scale hint was not used)
+    if fit.score is not None and abs(np.log(fit.scale_vs_hint)) > 0.05:
+        notes.append(
+            f"the fitted scale is {fit.scale_vs_hint:.3f} x the one expected from "
+            "the scale bars: check the markers of both projects"
+        )
+    return notes
+
+
+def _save_align_fit(args, src, tgt, T_raw, cam_fit, metrics, fit) -> None:
+    """Write a fit as JSON (``align --save-fit``), to use again with ``--fit``.
+
+    ``transform`` is raw source → raw target. ``reliable`` is None when nothing
+    judges the fit (cameras only, or fpfh). ``cameras`` holds the matched centres
+    and the RMS residual of the kept ones, in target raw units and in metres.
+    """
+    from substrata.fileio import atomic_write_text
+
+    cameras = None
+    if cam_fit is not None:
+        from substrata.geom import Transform
+        from substrata.measurements import camera_residuals
+
+        res = camera_residuals(
+            Transform(cam_fit["T"]).apply_to_points(cam_fit["src_xyz"]),
+            cam_fit["tgt_xyz"],
+            cam_fit["inliers"],
+        )
+        to_m = tgt["scale_factor"]
+        cameras = {
+            "matched": len(cam_fit["names"]),
+            "kept": int(np.sum(cam_fit["inliers"])),
+            "rms": float(res["rms"]),
+            "rms_m": float(res["rms"]) * to_m if to_m else None,
+            "transform": np.asarray(cam_fit["T"], dtype=float).tolist(),
+            "names": [str(n) for n in cam_fit["names"]],
+            "src_xyz": np.asarray(cam_fit["src_xyz"], dtype=float).tolist(),
+            "tgt_xyz": np.asarray(cam_fit["tgt_xyz"], dtype=float).tolist(),
+            "inliers": [bool(v) for v in cam_fit["inliers"]],
+        }
+    out = {
+        "source": _align_label(args.source, src),
+        "target": _align_label(args.target, tgt),
+        "method": _align_method(args),
+        "transform": np.asarray(T_raw, dtype=float).tolist(),
+        "metrics": {
+            k: float(v) if isinstance(v, (int, float, np.number)) else v
+            for k, v in (metrics or {}).items()
+        },
+        "reliable": None if fit is None else bool(fit.is_reliable),
+        "notes": [] if fit is None else _align_notes(fit),
+        "surface": None if fit is None else fit.to_dict(),
+        "cameras": cameras,
+    }
+    atomic_write_text(args.save_fit, json.dumps(out))
+    print(f"Wrote the fit: {args.save_fit}")
+
+
+def _read_align_fit(path: str, src: dict, tgt: dict, args) -> dict:
+    """A fit written by ``--save-fit``, checked to be of this source and target."""
+    from substrata.registration import RegistrationResult
+
+    try:
+        with open(path, encoding="utf-8") as f:
+            saved = json.load(f)
+        pair = (saved["source"], saved["target"])
+        here = (_align_label(args.source, src), _align_label(args.target, tgt))
+        if pair != here:
+            raise SystemExit(
+                f"align --fit: {path} is the fit of {pair[0]} to {pair[1]}, "
+                f"not of {here[0]} to {here[1]}"
+            )
+        T = np.asarray(saved["transform"], dtype=float)
+        if T.shape != (4, 4) or not np.isfinite(T).all():
+            raise ValueError("transform is not a 4x4 matrix")
+        cams, surface = saved["cameras"], saved["surface"]
+        return {
+            "T": T,
+            "method": saved["method"],
+            "metrics": saved["metrics"] or None,
+            "fit": None if surface is None else RegistrationResult.from_dict(surface),
+            "cam_fit": None if cams is None else {
+                "T": np.asarray(cams["transform"], dtype=float),
+                "src_xyz": np.asarray(cams["src_xyz"], dtype=float),
+                "tgt_xyz": np.asarray(cams["tgt_xyz"], dtype=float),
+                "inliers": np.asarray(cams["inliers"], dtype=bool),
+                "names": cams["names"],
+            },
+        }
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise SystemExit(f"align --fit: {path} is not a saved fit ({e})")
 
 
 def _align_scale_hint(info: dict, target: bool = False) -> float | None:
@@ -2795,6 +2910,8 @@ def _align_label(path: str, info: dict) -> str:
 
 def _align_method(args) -> str:
     """Human-readable description of the align method used."""
+    if getattr(args, "method_text", None):  # (a saved fit's own)
+        return args.method_text
     if args.cameras:
         method = "matching cameras"
         if args.max_residual is not None:
@@ -7762,6 +7879,28 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Write a QC PDF: summary, camera residuals (--cameras), location of "
             "the source within the target, and point-cloud correspondence"
+        ),
+    )
+    p_align.add_argument(
+        "--save-fit",
+        dest="save_fit",
+        type=str,
+        default=None,
+        metavar="JSON",
+        help=(
+            "Write the fit (transform, metrics, matched cameras) to a JSON file, "
+            "to inspect it first and use it later with --fit"
+        ),
+    )
+    p_align.add_argument(
+        "--fit",
+        dest="fit",
+        type=str,
+        default=None,
+        metavar="JSON",
+        help=(
+            "Use a fit written by --save-fit instead of fitting again, for --pdf, "
+            "--output-yaml, --as-parent or --as-baseline"
         ),
     )
     p_align.add_argument(

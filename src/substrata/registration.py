@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import json
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -115,6 +115,40 @@ class RegistrationResult:
             out["residual_shift_unexplained_m"] = self.shifts.unexplained_m
         out["seconds"] = self.seconds
         return out
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Everything as plain values (for JSON), see :meth:`from_dict`."""
+        out = {
+            f.name: getattr(self, f.name)
+            for f in fields(self)
+            if f.name not in ("transform", "shifts")
+        }
+        out = {k: None if v is None else float(v) for k, v in out.items()}
+        out["transform"] = np.asarray(self.transform, dtype=float).tolist()
+        out["shifts"] = None
+        if self.shifts is not None:
+            out["shifts"] = {
+                "centres": np.asarray(self.shifts.centres, dtype=float).tolist(),
+                "shifts": np.asarray(self.shifts.shifts, dtype=float).tolist(),
+                "rms_m": float(self.shifts.rms_m),
+                "unexplained_m": float(self.shifts.unexplained_m),
+            }
+        return out
+
+    @classmethod
+    def from_dict(cls, values: Dict[str, Any]) -> "RegistrationResult":
+        """The result that :meth:`to_dict` wrote."""
+        values = dict(values)
+        values["transform"] = np.asarray(values["transform"], dtype=float)
+        shifts = values.get("shifts")
+        if shifts is not None:
+            values["shifts"] = ResidualShifts(
+                np.asarray(shifts["centres"], dtype=float),
+                np.asarray(shifts["shifts"], dtype=float),
+                shifts["rms_m"],
+                shifts["unexplained_m"],
+            )
+        return cls(**values)
 
 
 # ---------------------------------------------------------------------- inputs

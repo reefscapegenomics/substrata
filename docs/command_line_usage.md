@@ -618,7 +618,7 @@ substrata intercepts-plot --fit-grid --animation-order categories
 
 Register a source to a target and print the alignment transform. `--source` and `--target` each take a PLY file, a project YAML (detected by the `.yaml`/`.yml` extension) or a project directory (resolved like other subcommands: its `<dirname>.yaml` if present, otherwise filename conventions).
 
-Usage: `substrata align --source PLY|YAML|DIR --target PLY|YAML|DIR [--method surface|fpfh | --cameras [--max-residual M] [--refine]] [--pdf PDF] [--no-scaling] [--voxel-size V] [--points N] [--output-yaml YAML] [--as-parent | --as-baseline] [--force]`
+Usage: `substrata align --source PLY|YAML|DIR --target PLY|YAML|DIR [--method surface|fpfh | --cameras [--max-residual M] [--refine]] [--pdf PDF] [--no-scaling] [--voxel-size V] [--points N] [--save-fit JSON | --fit JSON] [--output-yaml YAML] [--as-parent | --as-baseline] [--force]`
 
 The transform is always fitted between the **raw** (untransformed) models. Two matrices are printed:
 
@@ -655,6 +655,8 @@ Alignment methods:
 
 The plots come from `visualizations.plot_pcd_context`, `plot_pcd_correspondence` and `plot_camera_correspondence`. These take any two point clouds already in the same frame, so you can also use them outside `align`.
 
+`--save-fit JSON` writes the fit to a file (transform, metrics, matched cameras). `--fit JSON` uses it instead of fitting again, so you can look at a fit first and then store exactly that one, or write its report later. It is checked to be of the same source and target, and a fit that is probably wrong still needs `--force`. The aligner in substrata-explore works this way.
+
 `--output-yaml` writes a copy of the source project YAML whose `world_transform` is the raw source → oriented target transform. This replaces the source's previous `world_transform`, so loading that YAML puts the source in the target's oriented frame.
 
 `--as-parent` links the source to the target as its **parent** plot instead, and leaves the source `world_transform` (its local scale and orientation) untouched. It writes two keys to the source project YAML, or to a copy at `--output-yaml`. The rest of the file, including comments and relative paths, is kept as is.
@@ -676,6 +678,10 @@ The command also prints the scale ratio implied between the two world frames, `p
 # Align two timepoints that share no photos, with a QC report; store the link when it is good
 substrata align --source cur_sna_20m_20240305/ --target cur_sna_20m_20200303/ --pdf align_qc.pdf
 substrata align --source cur_sna_20m_20240305/ --target cur_sna_20m_20200303/ --as-baseline
+
+# Keep the fit, then store exactly that one (no second fit)
+substrata align --source cur_sna_20m_20240305/ --target cur_sna_20m_20200303/ --save-fit fit.json
+substrata align --source cur_sna_20m_20240305/ --target cur_sna_20m_20200303/ --fit fit.json --as-baseline
 
 # Align two point clouds
 substrata align --source source.ply --target target.ply

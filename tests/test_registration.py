@@ -256,6 +256,76 @@ class TestAlignCommand(unittest.TestCase):
     def test_force_writes_it(self):
         self._run(False, True).assert_called_once_with("out.yaml")
 
+    def _saved_run(self, d, **options):
+        """handle_align on a saved fit; returns the mocked YAML writer."""
+        from substrata import cli
+
+        init = SimpleNamespace(
+            world_transform=np.eye(4), save_config_to_yaml=mock.Mock(), id=None
+        )
+        info = {"ply": __file__, "cams_meta_json": None, "init": init,
+                "world_transform": np.eye(4), "scale_factor": 1.0}
+        args = dict(
+            source="a", target="b", cameras=False, refine=False, max_residual=None,
+            output_yaml=None, as_parent=False, as_baseline=False, pdf=None,
+            points=None, method="surface", no_scaling=False, voxel_size=None,
+            force=False, fit=None, save_fit=None,
+        )
+        args.update(options)
+        T = np.eye(4)
+        T[:3, 3] = (1, 2, 3)
+        fit = registration.RegistrationResult(
+            T, 0.8, 0.9, 1.0, 1.0, score=self.score, distinctness=2.0,
+            shifts=registration.ResidualShifts(np.ones((4, 3)), np.zeros((4, 3)),
+                                               0.02, 0.01),
+        )
+        with mock.patch.object(cli, "_load_align_input", return_value=info), \
+                mock.patch.object(cli, "_align_on_surfaces", return_value=fit) as f, \
+                mock.patch.object(registration, "sample_ply_points"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            cli.handle_align(SimpleNamespace(**args))
+        return init, f
+
+    def test_saved_fit_is_used_again_without_fitting(self):
+        self.score = 0.8
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "fit.json")
+            self._saved_run(d, save_fit=path)
+            init, fitted = self._saved_run(d, fit=path, output_yaml="out.yaml")
+        fitted.assert_not_called()
+        init.save_config_to_yaml.assert_called_once_with("out.yaml")
+        np.testing.assert_allclose(init.world_transform[:3, 3], (1, 2, 3))
+
+    def test_saved_unreliable_fit_still_needs_force(self):
+        self.score = 0.1
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "fit.json")
+            self._saved_run(d, save_fit=path)
+            with self.assertRaisesRegex(SystemExit, "probably wrong"):
+                self._saved_run(d, fit=path, output_yaml="out.yaml")
+            init, _ = self._saved_run(d, fit=path, output_yaml="out.yaml", force=True)
+        init.save_config_to_yaml.assert_called_once_with("out.yaml")
+
+    def test_saved_fit_of_another_pair_is_refused(self):
+        self.score = 0.8
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "fit.json")
+            self._saved_run(d, save_fit=path)
+            with self.assertRaisesRegex(SystemExit, "is the fit of a to b"):
+                self._saved_run(d, fit=path, source="b", target="a")
+
+    def test_result_survives_json(self):
+        import json
+
+        a = registration.RegistrationResult(
+            np.diag([2.0, 2, 2, 1]), 0.7, 0.8, 2.0, 1.01,
+            shifts=registration.ResidualShifts(np.ones((2, 3)), np.ones((2, 3)), 1, 2),
+        )
+        b = registration.RegistrationResult.from_dict(json.loads(json.dumps(a.to_dict())))
+        self.assertEqual(a.metrics(), b.metrics())
+        np.testing.assert_array_equal(a.transform, b.transform)
+        np.testing.assert_array_equal(a.shifts.centres, b.shifts.centres)
+
 
 if __name__ == "__main__":
     unittest.main()

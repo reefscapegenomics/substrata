@@ -5,6 +5,13 @@ checks it at start-up.
 
 ## 0.2.0.dev2 (unreleased)
 
+### 23 December 2026: `substrata align --save-fit` / `--fit`
+
+- **`substrata align --save-fit JSON`** writes a fit to a file and **`--fit JSON`** uses it again without fitting: look
+  at a fit first (substrata-explore's align tab), then store exactly that one (`--as-baseline`, `--as-parent`,
+  `--output-yaml`) or write its `--pdf`. The check that refuses a probably wrong fit without `--force` still applies.
+  In Python: `RegistrationResult.to_dict` / `from_dict`.
+
 ### 16 December 2026: plot overviews from the stratified cloud; `substrata multiview`
 
 - **`substrata views`** reads a uniform subsample of the project's stratified full-resolution PLY (one prefix read,
