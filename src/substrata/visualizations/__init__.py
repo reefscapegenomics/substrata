@@ -75,7 +75,7 @@ from substrata.visualizations.reports import (
 )
 from substrata.visualizations.alignment import (
     plot_camera_correspondence, plot_pcd_context, plot_pcd_correspondence,
-    save_align_qc_pdf,
+    plot_residual_shifts, save_align_qc_pdf,
 )
 from substrata.visualizations.runreports import (
     camsync_summary_figure, _classifier_example_pages, save_classifier_stats_pdf,
@@ -93,7 +93,7 @@ __all__ = [
     "plot_camera_correspondence", "plot_color_calibration_summary", "plot_color_card",
     "plot_color_preview", "plot_compare",
     "plot_depth_regression", "plot_measurements", "plot_multiview", "plot_pcd_context",
-    "plot_pcd_correspondence", "plot_text", "plot_views", "plot_xy_pca", "plt",
+    "plot_pcd_correspondence", "plot_residual_shifts", "plot_text", "plot_views", "plot_xy_pca", "plt",
     "render_card_face", "render_gap_fraction", "render_gap_fraction_axes", "save_align_qc_pdf",
     "save_annotation_matches_to_pdf", "save_classifier_stats_pdf",
     "save_color_calibration_pdf", "save_cropped_image_matches_to_pdf",

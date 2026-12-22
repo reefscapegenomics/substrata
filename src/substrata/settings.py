@@ -413,6 +413,30 @@ RGL_SCALEBARS = [
     ["target 45", "target 46", 0.07],
 ]
 
+# `substrata align` / registration.py (surface registration of repeat surveys):
+# points read per cloud, spacing of the final fit (m), and the distance within which
+# a point counts as matching (m)
+ALIGN_POINTS = 2_000_000
+ALIGN_VOXEL_M = 0.03
+ALIGN_MATCH_M = 0.05
+# relief maps: height minus its mean over this Gaussian sigma (m), clipped (m)
+ALIGN_RELIEF_SIGMA_M = 0.6
+ALIGN_RELIEF_CLIP_M = 0.4
+# scales searched, relative to the scale bars; smallest share of the smaller plot that
+# must overlap
+ALIGN_SCALE_RANGE = (0.25, 4.2)
+ALIGN_MIN_OVERLAP = 0.15
+# a fit scoring less is not stored without --force. On 245 pairs of Curacao timepoints
+# the one wrong fit scored 0, the right ones 0.48 or more
+ALIGN_MIN_SCORE = 0.45
+ALIGN_MIN_REFINED_MATCH = 0.3
+# a best placement less distinct than this is reported
+ALIGN_DISTINCT = 1.5
+# patches in which left-over shifts are measured (m), and the length taken for a target
+# without any scale (m)
+ALIGN_PATCH_M = 2.5
+ALIGN_ASSUMED_LENGTH_M = 25.0
+
 # PLY header comment marking a cloud whose RGB already has the project's YAML
 # color_correction baked in (decimate -c), so loading must not apply it again
 PLY_COLOR_CORRECTED_COMMENT = "substrata color_correction applied"

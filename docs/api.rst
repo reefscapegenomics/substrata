@@ -13,8 +13,8 @@ objects — :class:`~substrata.pointclouds.PointCloud`,
 public names of the core modules in one flat namespace (annotations, sidecars,
 color_calibration, pathrepair, cameras, pointclouds, stratified, initializer,
 measurements, visualizations, geom, settings, classification, pointfeatures,
-ortho, animations, segmentation, imageadjust, annotationpages, imagecrops and
-colonies; they are imported
+ortho, animations, segmentation, imageadjust, annotationpages, imagecrops,
+colonies and registration; they are imported
 on first use). Import the other modules by name, e.g.
 ``from substrata import imagesync``.
 
@@ -80,6 +80,11 @@ group (``substrata predict --camera-group``).
     :show-inheritance:
 
 .. automodule:: substrata.pointfeatures
+    :members:
+    :undoc-members:
+    :show-inheritance:
+
+.. automodule:: substrata.registration
     :members:
     :undoc-members:
     :show-inheritance:

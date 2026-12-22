@@ -618,7 +618,7 @@ substrata intercepts-plot --fit-grid --animation-order categories
 
 Register a source to a target and print the alignment transform. `--source` and `--target` each take a PLY file, a project YAML (detected by the `.yaml`/`.yml` extension) or a project directory (resolved like other subcommands: its `<dirname>.yaml` if present, otherwise filename conventions).
 
-Usage: `substrata align --source PLY|YAML|DIR --target PLY|YAML|DIR [--cameras [--max-residual M] [--refine]] [--pdf PDF] [--no-scaling] [--voxel-size V] [--points N] [--output-yaml YAML] [--as-parent | --as-baseline]`
+Usage: `substrata align --source PLY|YAML|DIR --target PLY|YAML|DIR [--method surface|fpfh | --cameras [--max-residual M] [--refine]] [--pdf PDF] [--no-scaling] [--voxel-size V] [--points N] [--output-yaml YAML] [--as-parent | --as-baseline] [--force]`
 
 The transform is always fitted between the **raw** (untransformed) models. Two matrices are printed:
 
@@ -627,10 +627,21 @@ The transform is always fitted between the **raw** (untransformed) models. Two m
 
 Alignment methods:
 
-- **Point clouds** (default): statistical outlier removal, then FPFH features with global RANSAC (rigid), then ICP refinement. ICP also estimates a uniform scale unless `--no-scaling` is given. The global stage is rigid and FPFH uses fixed radii, so it can fail when the two raw models differ a lot in scale. Check `ransac_fitness`/`fitness` in the printed metrics, or use `--cameras`.
-- **Matching cameras** (`--cameras`, project YAMLs only): uses the centres of cameras whose image names match in both projects. Names are compared by filename stem, case-insensitively, regardless of folder or camera group. The command then fits a least-squares similarity transform to those centres (rigid with `--no-scaling`). It needs at least 3 non-collinear shared cameras. Names that occur more than once in a project, and cameras without a pose, are skipped. Outlier pairs are rejected iteratively: fit, keep the cameras within the threshold, refit, until the inlier set is stable. This matters when a whole AUV run is placed differently in the two models, which shows up as a block of cameras with a near-constant offset. The default threshold is `median + 5 × 1.4826 × MAD` of the residuals; `--max-residual` sets a fixed threshold instead, in metres if the target has a `scale_factor`, otherwise in target units. The command lists the rejected cameras with their residuals, plus the RMS, median and maximum residual of the inliers. Add `--refine` to refine the camera-based fit with point-cloud ICP. The source is first moved into the target frame with the camera fit, then the target is cropped to the overlap (so a small plot inside a large model works), and the default voxel size is 0.5% of the overlap extent. Camera centres and reconstructed surfaces don't always agree exactly between two models (e.g. a few cm vertically), so use `--refine` when the surfaces should coincide, e.g. for annotations on the point cloud.
+- **Surfaces** (default, `--method surface`): made for repeat surveys, where the reef has changed, the surveyed areas differ and the two models have unrelated scales and orientations. It needs no shared photos. The cameras give the up direction and the scale bars a first scale; both are only hints, and wrong or missing scale bars are fine (scales from a quarter to about four times the hint are searched). The relief of the two plots is then compared over all headings, shifts and scales, the best placements are fitted and scored, and the winner is refined by point-to-plane ICP that leaves changed areas out. Fitting takes some 20 s with a GPU and 2 to 3 minutes without. The code is in `substrata.registration` (`register_surfaces`).
+- **FPFH** (`--method fpfh`): the older method, FPFH features with global RANSAC (rigid), then ICP. On repeat surveys of reef plots it was usually metres off, while reporting a high `fitness`.
+- **Matching cameras** (`--cameras`, project YAMLs only): uses the centres of cameras whose image names match in both projects. Names are compared by filename stem, case-insensitively, regardless of folder or camera group. The command then fits a least-squares similarity transform to those centres (rigid with `--no-scaling`). It needs at least 3 non-collinear shared cameras. Names that occur more than once in a project, and cameras without a pose, are skipped. Outlier pairs are rejected iteratively: fit, keep the cameras within the threshold, refit, until the inlier set is stable. This matters when a whole AUV run is placed differently in the two models, which shows up as a block of cameras with a near-constant offset. The default threshold is `median + 5 × 1.4826 × MAD` of the residuals; `--max-residual` sets a fixed threshold instead, in metres if the target has a `scale_factor`, otherwise in target units. The command lists the rejected cameras with their residuals, plus the RMS, median and maximum residual of the inliers. Add `--refine` to refine the camera-based fit on the surfaces, with the last step of the default method (the camera fit has to be within some 20 cm; a small plot inside a large model works). Camera centres and reconstructed surfaces don't always agree exactly between two models (e.g. a few cm vertically), so use `--refine` when the surfaces should coincide, e.g. for annotations on the point cloud.
 
-`--pdf` writes a QC report. Everything in it is drawn in the oriented target frame (metres when the target is scaled and oriented). The target cloud is loaded without the `--points` cap, so the overlap is dense enough for meaningful distances. The pages are:
+**Clouds and sampling.** A stratified PLY is sampled by a short read from its start, however large it is; any other PLY is read through once. `--points` sets the most points used per cloud (default 2 million) and `--voxel-size` the point spacing of the final fit (default 0.03 m). The transform applies to the full cloud.
+
+**Is the fit right?** The surface method prints:
+
+- `score` (0-1): how much of both surfaces matches. Below 0.45 the fit is called probably wrong, and `--output-yaml`, `--as-parent` and `--as-baseline` write nothing unless `--force` is given. On 245 pairs of Curaçao timepoints the one wrong fit scored 0 and the right ones 0.48 or more; the threshold was set on those pairs and not tested in other regions. After `--cameras --refine` there is no score, and a `surface_match` below 0.3 counts as wrong.
+- `distinctness`: how far the best placement stands out from the next one. Below 1.5 a note asks you to check it.
+- `surface_match`, `overlap`: the share of the overlapping surface within 5 cm of the target, and the share of the source that overlaps.
+- `scale_vs_hint`: the fitted scale over the one expected from the scale bars. More than 5% off usually means a wrong marker in one of the projects.
+- `residual_shift_rms_m`, `residual_shift_unexplained_m`: what one transform cannot fix, measured in patches of 2.5 m. When the second is much smaller than the first, the shifts vary smoothly over the plot, as when one of the models is bent.
+
+`--pdf` writes a QC report. Everything in it is drawn in the oriented target frame (metres when the target is scaled and oriented). The target cloud is read denser than for the fit (up to 20 million points), so that distances in the overlap are meaningful. The report is also written for a fit that is rejected. The pages are:
 
 1. **Summary**: inputs, method, camera counts and RMS, scale, and both matrices.
 2. **Camera residuals** (`--cameras` only): matched cameras on a top-down map coloured by residual under the final transform, with rejected cameras marked, plus a histogram.
@@ -640,6 +651,7 @@ Alignment methods:
    - **dz**: the vertical distance from each source point to a plane fitted to its nearest target points. dz isn't computed on near-vertical surfaces or over gaps in the target.
    - Top-down maps and histograms of both. The histograms report the target point spacing in the overlap, which is the lowest C2C you can expect.
    - Two thin cross-sections with both clouds overlaid.
+5. **Shifts left over** (surface method): the horizontal and vertical shift that would still bring each patch onto the target. A smooth pattern shows a bent model; single patches that stand out are more likely real change.
 
 The plots come from `visualizations.plot_pcd_context`, `plot_pcd_correspondence` and `plot_camera_correspondence`. These take any two point clouds already in the same frame, so you can also use them outside `align`.
 
@@ -661,10 +673,14 @@ Unlike plain `--output-yaml`, which writes the same `world_transform` but no lin
 The command also prints the scale ratio implied between the two world frames, `parent.world_transform @ parent_transform @ inv(world_transform)`. A value of 1 means both plots' scale factors agree. In Python, `ProjectInitializer.to_parent_world_transform(parent)` gives that transform, `parent_scale_ratio(parent)` gives the ratio, and `find_parent_project()` locates the parent's folder by `parent_id`. It searches sibling and ancestor folders, plus any extra folders you pass.
 
 ```bash
+# Align two timepoints that share no photos, with a QC report; store the link when it is good
+substrata align --source cur_sna_20m_20240305/ --target cur_sna_20m_20200303/ --pdf align_qc.pdf
+substrata align --source cur_sna_20m_20240305/ --target cur_sna_20m_20200303/ --as-baseline
+
 # Align two point clouds
 substrata align --source source.ply --target target.ply
 
-# Limit points for faster processing
+# Use more points than the default 2 million
 substrata align --source source.ply --target target.ply --points 5000000
 
 # Focal plot onto the oriented AUV model, using AUV images included in both models

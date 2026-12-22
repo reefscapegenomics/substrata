@@ -40,7 +40,7 @@ _STAR_MODULES = (
     "annotations", "sidecars", "color_calibration", "pathrepair", "cameras", "pointclouds",
     "stratified", "initializer", "measurements", "visualizations", "geom", "settings",
     "classification", "pointfeatures", "ortho", "animations", "segmentation", "imageadjust",
-    "annotationpages", "imagecrops", "colonies",
+    "annotationpages", "imagecrops", "colonies", "registration",
 )
 _state = {"loaded": False, "loading": False}
 

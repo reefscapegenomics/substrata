@@ -2348,7 +2348,8 @@ def _align_on_cameras(
     if len(matches) < 3:
         raise SystemExit(
             "align --cameras needs at least 3 cameras with matching names in "
-            f"source and target; found {len(matches)}"
+            f"source and target; found {len(matches)}. Without shared photos, leave "
+            "--cameras out: the surfaces are then matched."
         )
 
     # Fit on the raw (untransformed) camera centres
@@ -2399,9 +2400,11 @@ def handle_align(args):
     """Register a source to a target and print the transform.
 
     ``--source``/``--target`` are PLY files or project YAMLs. The transform is
-    fitted between the raw (untransformed) models, either by point-cloud
-    registration (FPFH/RANSAC + ICP) or, with ``--cameras``, from camera centres
-    with matching image names (optionally refined by ICP with ``--refine``).
+    fitted between the raw (untransformed) models, either from the surfaces
+    (:func:`substrata.registration.register_surfaces`; ``--method fpfh`` for the
+    older FPFH/RANSAC + ICP) or, with ``--cameras``, from camera centres with
+    matching image names (optionally refined on the surfaces with ``--refine``).
+    A fit that is probably wrong is not written to a YAML without ``--force``.
 
     Two matrices are printed: raw source → raw target, and raw source →
     oriented target (target ``world_transform`` applied on top). The latter can
@@ -2439,15 +2442,18 @@ def handle_align(args):
         for label, info in (("source", src), ("target", tgt)):
             if not info["ply"] or not os.path.isfile(info["ply"]):
                 raise SystemExit(f"align: {label} PLY not found ({info['ply']})")
-        # Raw clouds (world_transform not applied), optional stream decimation
-        return (
-            PointCloud(src["ply"], max_points=args.points),
-            PointCloud(tgt["ply"], max_points=args.points),
-        )
+        # Raw clouds (world_transform not applied)
+        if args.method == "surface":
+            from substrata.registration import sample_ply_points
+
+            n = args.points or settings.ALIGN_POINTS
+            return sample_ply_points(src["ply"], n), sample_ply_points(tgt["ply"], n)
+        n = args.points or 5_000_000
+        return tuple(PointCloud(i["ply"], max_points=n) for i in (src, tgt))
 
     allow_scaling = not args.no_scaling
     cam_fit = None
-    metrics = None
+    metrics = fit = None
     src_pcd = tgt_pcd = None
     if args.cameras:
         cam_fit = _align_on_cameras(
@@ -2457,15 +2463,28 @@ def handle_align(args):
         if args.refine:
             src_pcd, tgt_pcd = _load_pcds()
             try:
-                T_raw, metrics = src_pcd.get_auto_align_transform(
-                    tgt_pcd,
-                    voxel_size=args.voxel_size,
-                    allow_scaling=allow_scaling,
-                    init_transform=T_raw,
-                )
+                if args.method == "surface":
+                    fit = _align_on_surfaces(
+                        args, src, tgt, src_pcd, tgt_pcd, init_transform=T_raw
+                    )
+                    T_raw, metrics = fit.transform, fit.metrics()
+                else:
+                    T_raw, metrics = src_pcd.get_auto_align_transform(
+                        tgt_pcd,
+                        voxel_size=args.voxel_size,
+                        allow_scaling=allow_scaling,
+                        init_transform=T_raw,
+                    )
+                    print("ICP refinement metrics:", metrics)
             except ValueError as e:
                 raise SystemExit(f"align --refine: {e}")
-            print("ICP refinement metrics:", metrics)
+    elif args.method == "surface":
+        src_pcd, tgt_pcd = _load_pcds()
+        try:
+            fit = _align_on_surfaces(args, src, tgt, src_pcd, tgt_pcd)
+        except ValueError as e:
+            raise SystemExit(f"align: {e}")
+        T_raw, metrics = fit.transform, fit.metrics()
     else:
         src_pcd, tgt_pcd = _load_pcds()
         # Transform that maps source → target space
@@ -2486,6 +2505,16 @@ def handle_align(args):
                 T_final,
             )
 
+    # the report is written for a rejected fit too: it shows what went wrong
+    if args.pdf:
+        _save_align_qc_pdf(args, src, tgt, T_raw, T_final, cam_fit, metrics, fit)
+    writes = args.as_parent or args.as_baseline or args.output_yaml
+    if writes and fit is not None and not fit.is_reliable and not args.force:
+        raise SystemExit(
+            "align: the fit is probably wrong, so no YAML was written. Check it with "
+            "--pdf; --force writes it anyway."
+        )
+
     if args.as_parent:
         _write_align_parent(args, src, tgt, T_raw)
     elif args.as_baseline:
@@ -2499,10 +2528,79 @@ def handle_align(args):
         init.save_config_to_yaml(args.output_yaml)
         print(f"Wrote aligned source project YAML: {args.output_yaml}")
 
-    if args.pdf:
-        _save_align_qc_pdf(
-            args, src, tgt, T_raw, T_final, cam_fit, metrics, src_pcd, tgt_pcd
+
+def _align_scale_hint(info: dict, target: bool = False) -> float | None:
+    """Metres per raw unit of an align input, or None when nothing tells.
+
+    For the source it is a starting hint only, best taken from its scale bars (the
+    median, so that one bad bar does not count): a ``world_transform`` may come from
+    an earlier alignment. The target's defines the metres reported, so there its own
+    frame comes first.
+    """
+    init = info["init"]
+    if init is None:
+        return None
+    bars = None
+    csv_path = init.markers_filepath
+    if csv_path and os.path.isfile(csv_path):
+        try:
+            data = Scalebars(
+                settings.RGL_SCALEBARS, Annotations(csv_path, orig_coords_only=True)
+            ).data
+            found = [b.calc_scale_factor() for b in data if b.length > 0.1]
+            found = [f for f in found if f]
+            bars = float(np.median(found)) if found else None
+        except (KeyError, ValueError) as e:
+            print(f"Scale bars of {init.id} not used: {e}")
+    frame = None
+    if not init.world_transform_is_identity:
+        frame = uniform_scale(init.world_transform)
+    options = (frame, init.scale_factor, bars) if target else (
+        bars, init.scale_factor, frame)
+    return next((float(o) for o in options if o), None)
+
+
+def _align_on_surfaces(args, src, tgt, src_points, tgt_points, init_transform=None):
+    """Register the raw clouds (:mod:`substrata.registration`) and print the result.
+
+    With ``init_transform`` only the last, fine step runs. Returns the
+    ``RegistrationResult``.
+    """
+    from substrata import registration
+
+    def _up(info):
+        meta = info["cams_meta_json"]
+        if meta and os.path.isfile(meta):
+            return registration.camera_up_vector(meta)
+        return None
+
+    kwargs = dict(
+        dst_scale=_align_scale_hint(tgt, target=True),
+        fit_scale=not args.no_scaling,
+        voxel_m=args.voxel_size or settings.ALIGN_VOXEL_M,
+    )
+    if init_transform is not None:
+        fit = registration.refine_registration(
+            src_points, tgt_points, init_transform, **kwargs
         )
+    else:
+        fit = registration.register_surfaces(
+            src_points, tgt_points, _up(src), _up(tgt),
+            src_scale=_align_scale_hint(src), **kwargs,
+        )
+    print("Fit:")
+    for key, value in fit.metrics().items():
+        print(f"  {key}: {value:.4f}" if value is not None else f"  {key}: n/a")
+    if not fit.is_reliable:
+        print("WARNING: this fit is probably WRONG (little of the surface matches).")
+    elif fit.distinctness is not None and fit.distinctness < settings.ALIGN_DISTINCT:
+        print("Note: another placement correlated nearly as well; check it with --pdf.")
+    if init_transform is None and abs(np.log(fit.scale_vs_hint)) > 0.05:
+        print(
+            f"Note: the fitted scale is {fit.scale_vs_hint:.3f} x the one expected "
+            "from the scale bars; check the markers of both projects."
+        )
+    return fit
 
 
 def _align_link_yaml(args, init, flag: str) -> str:
@@ -2579,21 +2677,41 @@ def _write_align_baseline(args, src: dict, tgt: dict, T_raw: np.ndarray) -> None
     )
 
 
-def _save_align_qc_pdf(
-    args, src, tgt, T_raw, T_final, cam_fit, metrics, src_pcd, tgt_pcd
-):
+def _align_qc_cloud(ply: str, transform: np.ndarray, max_points: int):
+    """A cloud for the QC report, moved by ``transform``.
+
+    At most ``max_points`` are used: a short read for a stratified PLY, a sample of
+    the whole file for others.
+    """
+    from substrata.geom import Transform
+    from substrata.pointclouds import PointCloud, SimplePointCloud
+    from substrata.stratified import StratifiedPly, is_stratified
+
+    if is_stratified(ply):
+        cloud = StratifiedPly(ply)
+        n = cloud.prefix_for_budget(max_points)
+        records = cloud.read_prefix(n)
+        xyz = np.asarray(cloud.xyz(records), dtype=float)
+        rgb = np.asarray(cloud.rgb(records), dtype=float)
+        rgb = rgb / 255.0 if rgb.size and rgb.max() > 1 else rgb
+    else:
+        pcd = PointCloud(ply, max_points=max_points)
+        xyz, rgb = np.asarray(pcd.points), pcd.colors
+    return SimplePointCloud(Transform(transform).apply_to_points(xyz), rgb)
+
+
+def _save_align_qc_pdf(args, src, tgt, T_raw, T_final, cam_fit, metrics, fit=None):
     """Write the align QC PDF (summary, cameras, context, correspondence).
 
     Everything is in the oriented target frame (metres when the target has a
-    scale/orientation). The target is (re)loaded without the --points cap so
-    the overlap is dense enough for meaningful point distances. The statistics
+    scale/orientation). The target is read denser than for the fit, so that the
+    point distances in the overlap mean something. The statistics
     are :func:`substrata.measurements.camera_residuals` and
     :func:`~substrata.measurements.pcd_correspondence`; the pages are drawn by
     :func:`substrata.visualizations.save_align_qc_pdf`.
     """
     from substrata import measurements, visualizations
     from substrata.geom import Transform
-    from substrata.pointclouds import PointCloud, SimplePointCloud
 
     W_t = tgt["world_transform"]
     oriented = not np.allclose(W_t, np.eye(4))
@@ -2603,19 +2721,9 @@ def _save_align_qc_pdf(
     for label, info in (("source", src), ("target", tgt)):
         if not info["ply"] or not os.path.isfile(info["ply"]):
             raise SystemExit(f"align --pdf: {label} PLY not found ({info['ply']})")
-    if src_pcd is None:
-        src_pcd = PointCloud(src["ply"], max_points=args.points)
-    print("Loading target point cloud for the QC report (no --points cap)")
-    tgt_pcd = PointCloud(tgt["ply"])
-
-    src_qc = SimplePointCloud(
-        Transform(T_final).apply_to_points(np.asarray(src_pcd.points)),
-        src_pcd.colors,
-    )
-    tgt_qc = SimplePointCloud(
-        Transform(W_t).apply_to_points(np.asarray(tgt_pcd.points)),
-        tgt_pcd.colors,
-    )
+    print("Loading the clouds for the QC report")
+    src_qc = _align_qc_cloud(src["ply"], T_final, 5_000_000)
+    tgt_qc = _align_qc_cloud(tgt["ply"], W_t, settings.OVERVIEW_POINTS)
 
     summary = [
         "substrata align QC",
@@ -2638,8 +2746,11 @@ def _save_align_qc_pdf(
             f"{cam_res['rms']:.4f} {units}",
         ]
     if metrics is not None:
-        stage = "ICP refinement" if cam_fit is not None else "registration"
-        summary += ["", f"{stage} metrics (target raw units):"] + [
+        stage = "refinement" if cam_fit is not None else "registration"
+        unit = "" if fit is not None else " (target raw units)"
+        if fit is not None and not fit.is_reliable:
+            summary += ["", "*** THIS FIT IS PROBABLY WRONG ***"]
+        summary += ["", f"{stage} metrics{unit}:"] + [
             f"  {k}: {round(v, 4) if isinstance(v, float) else v}"
             for k, v in metrics.items()
         ]
@@ -2658,9 +2769,16 @@ def _save_align_qc_pdf(
     cameras = None
     if cam_fit is not None:
         cameras = (cam_src, cam_tgt, cam_fit["inliers"], cam_res)
+    shifts = None
+    if fit is not None and fit.shifts is not None:
+        shifts = (
+            Transform(W_t).apply_to_points(fit.shifts.centres),
+            fit.shifts.shifts @ W_t[:3, :3].T,
+            fit.shifts,
+        )
     visualizations.save_align_qc_pdf(
         args.pdf, "\n".join(summary), src_qc, tgt_qc, corr, labels=labels,
-        units=units, cameras=cameras,
+        units=units, cameras=cameras, shifts=shifts,
     )
     print("Point-cloud correspondence:",
           {k: round(v, 4) for k, v in corr.stats.items()})
@@ -2685,6 +2803,8 @@ def _align_method(args) -> str:
             method += " (automatic outlier rejection)"
         if args.refine:
             method += " + ICP refinement"
+    elif args.method == "surface":
+        method = "surfaces (relief search + robust ICP)"
     else:
         method = "point clouds (FPFH/RANSAC + ICP)"
     if args.no_scaling:
@@ -7573,8 +7693,26 @@ def build_parser() -> argparse.ArgumentParser:
         "--points",
         dest="points",
         type=int,
-        default=5_000_000,
-        help="Max points to stream-load",
+        default=None,
+        help=(
+            "Most points read per cloud (default 2,000,000; 5,000,000 with "
+            "--method fpfh)"
+        ),
+    )
+    p_align.add_argument(
+        "--method",
+        choices=("surface", "fpfh"),
+        default="surface",
+        help=(
+            "How to fit the point clouds. surface (default): match the relief of "
+            "both plots over all headings, shifts and scales, then robust ICP. "
+            "fpfh: the older FPFH/RANSAC + ICP"
+        ),
+    )
+    p_align.add_argument(
+        "--force",
+        action="store_true",
+        help="Write the YAML even when the fit is probably wrong",
     )
     p_align.add_argument(
         "--cameras",
@@ -7611,7 +7749,10 @@ def build_parser() -> argparse.ArgumentParser:
         dest="voxel_size",
         type=float,
         default=None,
-        help="Registration voxel size (default: 2%% of target extent)",
+        help=(
+            "Point spacing of the final fit in metres (default 0.03); with "
+            "--method fpfh in target raw units (default: 2%% of the extent)"
+        ),
     )
     p_align.add_argument(
         "--pdf",

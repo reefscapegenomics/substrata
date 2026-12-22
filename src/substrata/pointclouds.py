@@ -1488,6 +1488,11 @@ class PointCloud:
         fail when the two clouds differ substantially in scale; supply an
         ``init_transform`` (e.g. from matched cameras) in that case.
 
+        For repeat surveys of a reef use
+        :func:`substrata.registration.register_surfaces` (the default of
+        ``substrata align``): this method is often metres off there, with a high
+        fitness.
+
         Args:
             target: Destination cloud to align to (remains fixed).
             voxel_size: Downsample size for features; if None, 2% of the smaller

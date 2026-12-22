@@ -393,6 +393,66 @@ def plot_camera_correspondence(
     return fig
 
 
+def plot_residual_shifts(
+    centres, shifts, rms_m, unexplained_m, units="m", labels=("source", "target"),
+    title=None, width=12, height=None,
+):
+    """Map the shifts that a single transform leaves over (bent models).
+
+    Args:
+        centres: (N, 3) patch centres in the frame drawn.
+        shifts: (N, 3) shift that would bring each source patch onto the target.
+        rms_m: RMS length of the shifts in metres
+            (:class:`substrata.registration.ResidualShifts`).
+        unexplained_m: RMS left after predicting each patch from its neighbours.
+        units: Coordinate unit label.
+        labels: Names of source and target.
+        title: Optional figure title.
+        width: Figure width in inches.
+        height: Figure height in inches (default: to fit the plot's shape).
+
+    Returns:
+        matplotlib.figure.Figure: The generated figure.
+    """
+    centres, shifts = np.asarray(centres), np.asarray(shifts)
+    size = np.ptp(centres[:, :2], axis=0)
+    span = float(size.max()) or 1.0
+    if height is None:
+        ratio = (size[1] + 0.15 * span) / (size[0] + 0.15 * span)
+        height = float(np.clip(2 * 0.8 * width * ratio + 2.5, 5, 16))
+    fig, axes = plt.subplots(2, 1, figsize=(width, height))
+    flat = np.linalg.norm(shifts[:, :2], axis=1)
+    longest = max(float(flat.max()), 1e-9)
+    ax = axes[0]
+    q = ax.quiver(
+        centres[:, 0], centres[:, 1], shifts[:, 0], shifts[:, 1], flat,
+        cmap="viridis", angles="xy", scale_units="xy", scale=longest / (0.1 * span),
+        width=0.004,
+    )
+    fig.colorbar(q, ax=ax, label=f"horizontal shift ({units})")
+    ax.set_title("Horizontal (arrows enlarged)")
+    ax = axes[1]
+    lim = max(float(np.abs(shifts[:, 2]).max()), 1e-9)
+    sc = ax.scatter(centres[:, 0], centres[:, 1], c=shifts[:, 2], s=120,
+                    cmap="RdBu_r", vmin=-lim, vmax=lim, edgecolors="0.5", lw=0.5)
+    fig.colorbar(sc, ax=ax, label=f"vertical shift ({units})")
+    ax.set_title("Vertical")
+    for ax in axes:
+        ax.set_aspect("equal", adjustable="box")
+        pad = 0.07 * span
+        for k, limits in ((0, ax.set_xlim), (1, ax.set_ylim)):
+            limits(centres[:, k].min() - pad, centres[:, k].max() + pad)
+        ax.set_xlabel(f"x ({units})")
+        ax.set_ylabel(f"y ({units})")
+    head = title or f"Shifts left over, {labels[0]} to {labels[1]}"
+    fig.suptitle(
+        f"{head}\nRMS {rms_m * 100:.1f} cm; {unexplained_m * 100:.1f} cm not "
+        "predictable from neighbouring patches (much less than the RMS: a bend)"
+    )
+    fig.tight_layout()
+    return fig
+
+
 def save_align_qc_pdf(
     pdf_path,
     summary_text,
@@ -402,6 +462,7 @@ def save_align_qc_pdf(
     labels=("source", "target"),
     units="m",
     cameras=None,
+    shifts=None,
 ):
     """Write the ``substrata align --pdf`` QC report.
 
@@ -423,6 +484,9 @@ def save_align_qc_pdf(
         cameras: ``(src_xyz, tgt_xyz, inliers, residuals)``: matched camera
             centres in the target frame and their
             :func:`substrata.measurements.camera_residuals`, or None.
+        shifts: ``(centres, shifts, result)``: patches and their left-over shifts
+            in the target frame and the
+            :class:`substrata.registration.ResidualShifts`, or None.
     """
     import matplotlib
 
@@ -448,6 +512,12 @@ def save_align_qc_pdf(
         src, tgt, labels=labels, units=units,
         title="Correspondence in the overlap", result=correspondence,
     ))
+    if shifts is not None:
+        centres, vectors, result = shifts
+        figs.append(plot_residual_shifts(
+            centres, vectors, result.rms_m, result.unexplained_m,
+            units=units, labels=labels,
+        ))
     with PdfPages(pdf_path) as pdf:
         for fig in figs:
             pdf.savefig(fig)
